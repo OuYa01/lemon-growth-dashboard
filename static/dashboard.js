@@ -1,7 +1,7 @@
 
 
 // ── Config ────────────────────────────────────────────────────────
-const API_BASE = 'http://localhost:5000';
+const API_BASE = '';
 
 // ── Global state ──────────────────────────────────────────────────
 let G         = {};
@@ -23,11 +23,14 @@ const C = {
 
 // LOADING
 function setLoading(pct, msg) {
-  document.getElementById('loading-bar').style.width = pct + '%';
-  document.getElementById('loading-status').textContent = msg;
+  const bar = document.getElementById('loading-bar');
+  const status = document.getElementById('loading-status');
+  if (bar) bar.style.width = pct + '%';
+  if (status) status.textContent = msg;
 }
 function hideLoading() {
   const s = document.getElementById('loading-screen');
+  if (!s) return;
   s.classList.add('done');
   setTimeout(() => s.remove(), 500);
 }
@@ -38,9 +41,24 @@ async function fetchAndRender() {
   try {
     setLoading(40, 'Fetching measurements…');
     const res = await fetch(`${API_BASE}/api/data`);
-    if (!res.ok) throw new Error(`Server returned ${res.status}`);
+    if (!res.ok) throw new Error(res.status === 503 ?
+      'Synchronized measurements unavailable. Run sync_measurements.py, then refresh.' :
+      `Server returned ${res.status}`);
     setLoading(70, 'Processing data…');
     G = await res.json();
+    document.getElementById('error-banner').style.display = 'none';
+    document.getElementById('status-pill').classList.remove('error');
+    document.getElementById('status-text').textContent = G._meta.scope ? 'Synchronized' : 'Local';
+    document.getElementById('data-source').textContent = G._meta.source;
+    document.getElementById('mock-banner').style.display = G._meta.demo ? 'block' : 'none';
+    document.getElementById('source-detail').textContent = G._meta.scope ? 'One summary per fruit and day' : 'Daily measurements';
+    const panels = document.getElementById('measurement-panels');
+    panels.hidden = G.fleet_daily.length === 0;
+    if (panels.hidden) {
+      showError('No measurements meet the display criteria.');
+      hideLoading();
+      return;
+    }
     ZOOM = { scale: 1, offset: 0 };
     // Fetch anomalies in parallel
     try {
@@ -54,7 +72,11 @@ async function fetchAndRender() {
     setTimeout(hideLoading, 300);
   } catch (err) {
     setLoading(100, 'Error');
+    document.getElementById('measurement-panels').hidden = true;
+    document.getElementById('mock-banner').style.display = 'none';
     showError(err.message);
+    document.getElementById('status-pill').classList.add('error');
+    document.getElementById('status-text').textContent = 'Unavailable';
     hideLoading();
   }
 }
@@ -62,10 +84,7 @@ async function fetchAndRender() {
 function showError(msg) {
   const b = document.getElementById('error-banner');
   b.style.display = 'block';
-  b.innerHTML = `⚠ Could not reach backend: <strong>${msg}</strong><br>
-    <span style="opacity:0.7">Make sure <code>python server.py</code> is running at ${API_BASE}</span>`;
-  document.getElementById('status-pill').classList.add('error');
-  document.getElementById('status-text').textContent = 'Offline';
+  b.textContent = msg;
 }
 
 // VIEW / FILTER HELPERS
@@ -102,11 +121,8 @@ function filteredSummary() {
 
 // INIT — runs once after first fetch
 function initView() {
-  const m = G._meta;
-  document.getElementById('data-source').textContent = m.source;
   document.getElementById('current-date').textContent =
     new Date().toLocaleDateString('en-GB', { weekday:'short', day:'numeric', month:'long', year:'numeric' });
-  if (m.source === 'mock') document.getElementById('mock-banner').style.display = 'block';
 
   VIEW.start = firstDate();
   VIEW.end   = lastDate();
@@ -142,7 +158,7 @@ function redrawAll() {
     `${s.diameter_delta >= 0 ? '+' : ''}${s.diameter_delta.toFixed(2)} cm vs prev day`, s.diameter_delta < 0);
   setKpi('kpi-days', s.days_monitored, '', s.date_range, false);
   setKpi('kpi-conf', (s.avg_confidence * 100).toFixed(1), '%',
-    `${s.measurements.toLocaleString()} total measurements`, false);
+    `${s.measurements.toLocaleString()} ${G._meta.scope ? 'fruit-day summaries' : 'total measurements'}`, false);
 
   updateMinimapSelection();
   drawChart1(fleet);
@@ -855,7 +871,7 @@ function drawChart4(fleet) {
 // INIT
 window.addEventListener('load', fetchAndRender);
 window.addEventListener('resize', () => {
-  if (!G.fleet_daily) return;
+  if (!G.fleet_daily?.length || document.getElementById('measurement-panels').hidden) return;
   drawMinimap();
   redrawAll();
 });
@@ -864,6 +880,7 @@ window.addEventListener('resize', () => {
 // CSV DOWNLOAD — built client-side from G data (no CORS issues)
 
 function downloadCSV() {
+  if (!G.fleet_daily?.length || document.getElementById('measurement-panels').hidden) return;
   const btn = document.getElementById('download-btn');
   if (btn) { btn.textContent = '⏳ Preparing…'; btn.disabled = true; }
 
@@ -883,8 +900,10 @@ function downloadCSV() {
     rows.sort((a, b) => a.date.localeCompare(b.date) || +a.lemon_id - +b.lemon_id);
 
     // Build CSV string
-    const header = 'date,lemon_id,diameter_cm';
-    const lines  = rows.map(r => `${r.date},${r.lemon_id},${r.diameter_cm}`);
+    const scope = G._meta.scope;
+    const header = 'date,lemon_id,diameter_cm' + (scope ? ',device_id,experiment_id,dataset_provenance' : '');
+    const suffix = scope ? `,${scope.device_id},${scope.experiment_id},${scope.dataset_provenance}` : '';
+    const lines = rows.map(r => `${r.date},${r.lemon_id},${r.diameter_cm}${suffix}`);
     const csv    = [header, ...lines].join('\n');
 
     // Trigger browser download via Blob

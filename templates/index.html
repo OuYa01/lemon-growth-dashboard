@@ -38,11 +38,10 @@
   <!-- ── Banners ────────────────────────────────────────── -->
   <div id="error-banner"></div>
   <div id="mock-banner">
-    ⚠ Demo mode — no data file found on server. Displaying synthetic mock data.
-    Place <code style="color:#6DCFA0">lemon_measurements.csv</code> in the
-    <code style="color:#6DCFA0">data/</code> folder and restart the server.
+    Demonstration dataset
   </div>
 
+  <div id="measurement-panels">
   <!-- ── KPI strip ──────────────────────────────────────── -->
   <div class="kpi-strip">
     <div class="kpi-card">
@@ -177,6 +176,8 @@
     <div id="anomaly-list" class="anomaly-list"><!-- built by JS --></div>
   </div>
 
+  </div>
+
   <!-- ── Footer ─────────────────────────────────────────── -->
   <footer class="footer">
     <div class="footer-note">
@@ -184,7 +185,7 @@
     </div>
   
     <div class="footer-note">
-      Source: Fixed camera · 30-min capture · Daily batch at 20:00
+      <span id="source-detail">Daily measurements</span>
     </div>
   
     <div class="footer-note">
