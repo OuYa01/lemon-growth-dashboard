@@ -15,8 +15,10 @@ from datetime import datetime, timedelta
 
 import numpy as np
 import pandas as pd
-from flask import Flask, jsonify, render_template
+from flask import Flask, abort, jsonify, render_template
 from flask_cors import CORS
+
+from sync_measurements import COLUMNS, SCOPE, configuration, csv_path
 
 # ── Base directory: always the folder where server.py lives ───────
 # This makes paths work correctly no matter which directory you run
@@ -28,19 +30,36 @@ CSV_PATH     = os.environ.get("LEMON_CSV",    os.path.join(BASE_DIR, "data", "le
 SQLITE_PATH  = os.environ.get("LEMON_SQLITE", os.path.join(BASE_DIR, "data", "lemon_measurements.db"))
 SQLITE_TABLE = "lemon_measurements"
 CONF_THRESHOLD = 0.70
+MODE = os.environ.get("LEMON_MODE", "demo")
+if MODE not in ("demo", "remote"):
+    raise ValueError("LEMON_MODE must be demo or remote")
+REMOTE_SCOPE = configuration() if MODE == "remote" else None
+if REMOTE_SCOPE is not None:
+    CSV_PATH = csv_path(REMOTE_SCOPE)
 
 # Flask paths also anchored to BASE_DIR so templates/static always found
 app = Flask(__name__,
             template_folder=os.path.join(BASE_DIR, "templates"),
             static_folder=os.path.join(BASE_DIR, "static"))
-CORS(app)
+if REMOTE_SCOPE is None:
+    CORS(app)
 
 
 # ── Data loading ──────────────────────────────────────────────────
 def load_raw() -> tuple[pd.DataFrame, str]:
+    if REMOTE_SCOPE is not None:
+        try:
+            df = pd.read_csv(CSV_PATH, parse_dates=["timestamp"], dtype={key: str for key in SCOPE},
+                             keep_default_na=False)
+            if set(df.columns) != set(COLUMNS) or any(
+                    not df[key].eq(value).all() for key, value in REMOTE_SCOPE.items()):
+                raise ValueError("Invalid synchronized CSV or scope")
+        except (OSError, ValueError):
+            abort(503, description="Synchronized measurements unavailable. Run sync_measurements.py.")
+        return df, "Sheets daily summaries: " + " / ".join(REMOTE_SCOPE.values())
     if os.path.exists(CSV_PATH):
         df = pd.read_csv(CSV_PATH, parse_dates=["timestamp"])
-        return df, f"csv:{CSV_PATH}"
+        return df, "demo CSV" if CSV_PATH == os.path.join(BASE_DIR, "data", "lemon_measurements.csv") else f"csv:{CSV_PATH}"
     if os.path.exists(SQLITE_PATH):
         con = sqlite3.connect(SQLITE_PATH)
         df  = pd.read_sql(f"SELECT * FROM {SQLITE_TABLE}", con, parse_dates=["timestamp"])
@@ -58,6 +77,9 @@ def process(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def build_payload(df: pd.DataFrame) -> dict:
+    if df.empty:
+        return {"fleet_daily": [], "lemon_daily": {}, "latest_dist": [], "lemon_ids": [],
+                "summary": {"measurements": 0, "latest_date": None}}
     fleet = (
         df.groupby("date")["diameter_cm"]
         .agg(median=lambda x: float(np.median(x)),
@@ -151,6 +173,9 @@ def api_data():
         "rows_raw":  len(raw),
         "rows_kept": len(df),
         "filtered":  len(raw) - len(df),
+        "scope": REMOTE_SCOPE,
+        "demo": source in ("mock", "demo CSV") or (REMOTE_SCOPE is not None and
+                REMOTE_SCOPE["dataset_provenance"] in ("synthetic", "demonstration")),
     }
     return jsonify(payload)
 
@@ -164,7 +189,10 @@ def api_download():
     # Add a human-readable date column
     df_out = df.copy()
     df_out["date"] = df_out["timestamp"].dt.strftime("%Y-%m-%d")
-    csv_str = df_out[["timestamp","lemon_id","diameter_cm","confidence","date"]].to_csv(index=False)
+    columns = ["timestamp", "lemon_id", "diameter_cm", "confidence", "date"]
+    if REMOTE_SCOPE is not None:
+        columns.extend([*SCOPE, "timezone", "batch_id", "revision"])
+    csv_str = df_out[columns].to_csv(index=False)
     return Response(
         csv_str,
         mimetype="text/csv",
@@ -240,6 +268,7 @@ if __name__ == "__main__":
     print(f"  Status      : http://localhost:5000/api/status")
     print("  ─────────────────────────────────────\n")
     if not os.path.exists(CSV_PATH):
-        print("  ⚠  WARNING: CSV not found — serving mock data")
+        print("  CSV unavailable. Run sync_measurements.py." if REMOTE_SCOPE is not None
+              else "  CSV unavailable. Demo fallback can be used.")
         print(f"     Expected file at: {CSV_PATH}\n")
-    app.run(debug=True, port=5000)
+    app.run(host="127.0.0.1", debug=REMOTE_SCOPE is None, port=5000)

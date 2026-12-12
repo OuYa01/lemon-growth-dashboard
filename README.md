@@ -135,3 +135,33 @@ numpy>=1.26
 ---
 
 *Station El Guerdane · Precision Agriculture · Citrus Division*
+
+## Private Sheets synchronization
+
+Use the separate integration branches for the monitor and dashboard. Configure
+the dashboard with the same device, experiment and provenance as the Apps Script
+receiver. PowerShell 7 example:
+
+~~~powershell
+$env:LEMON_MODE = 'remote'
+$env:LEMON_DEVICE_ID = 'pi-lab-01'
+$env:LEMON_EXPERIMENT_ID = 'lab-handover-P0'
+$env:LEMON_DATA_PROVENANCE = 'operator_provided'
+$env:LEMON_SHEETS_URL = '<Apps Script /exec URL>'
+$env:LEMON_SHEETS_READ_TOKEN = Read-Host -MaskInput 'Sheets reader token'
+python sync_measurements.py
+Remove-Item Env:LEMON_SHEETS_READ_TOKEN
+python server.py
+~~~
+
+Open [the local dashboard](http://localhost:5000). After another sync, use
+**Refresh Data**. The dashboard keeps its confidence filter and shows one
+summary per fruit and day. The CSV date represents the measurement day and
+includes device, experiment, provenance, timezone, batch UUID and revision.
+
+Remote mode reads one scoped CSV in the ignored `runtime/` directory. A failed
+sync retains the previous CSV. A missing CSV is reported in the UI. Default mode
+continues to use the bundled demonstration CSV or the existing local sources.
+A synthetic remote run has its own provenance and CSV. If a sync process is
+interrupted, verify it has exited before deleting its matching `runtime/*.lock`
+file and retrying. Keep the runtime CSV and credentials out of commits.
