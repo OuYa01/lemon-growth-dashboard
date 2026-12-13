@@ -46,19 +46,40 @@ class DeploymentTests(unittest.TestCase):
             run_dashboard.backup_database(self.source, self.target)
         self.assertFalse(self.target.exists())
 
+    def test_migration_backup_preserves_replays_and_detects_rollback_divergence(self):
+        from ingestion import commit_snapshot
+        from test_ingestion import snapshot
+
+        batch = snapshot()
+        self.assertIsNone(commit_snapshot(self.source, batch))
+        deployment = self.root / 'Citrus Growth Monitor' / 'LemonDashboard' / 'state'
+        deployment.mkdir(parents=True)
+        installed = deployment / 'ingestion.sqlite3'
+        expected = run_dashboard.database_manifest(self.source)
+        self.assertEqual(run_dashboard.backup_database(self.source, installed), 1)
+        self.assertEqual(run_dashboard.database_manifest(installed), expected)
+        self.assertIsNone(commit_snapshot(installed, batch))
+        self.assertEqual(run_dashboard.database_manifest(installed), expected)
+        self.assertEqual(run_dashboard.backup_database(installed, self.target), 1)
+        self.assertEqual(run_dashboard.database_manifest(self.target), expected)
+        self.assertIsNone(commit_snapshot(installed, snapshot(revision=2)))
+        self.assertNotEqual(run_dashboard.database_manifest(installed), expected)
+        self.assertEqual(run_dashboard.database_manifest(self.source), expected)
+
     def test_public_runner_does_not_open_writer_token(self):
         import os
         import sys
         from types import SimpleNamespace
-        (self.root / 'logs').mkdir()
-        (self.root / 'config.json').write_text(
+        root = self.root / 'Citrus Growth Monitor' / 'LemonDashboardPublic'
+        (root / 'logs').mkdir(parents=True)
+        (root / 'config.json').write_text(
             '{"device_id":"demo","experiment_id":"run","provenance":"synthetic"}', encoding='utf-8')
         observed = []
 
         def listener(app, **options):
             observed.append((options, dict(os.environ)))
 
-        with patch.object(run_dashboard, 'ROOT', self.root), \
+        with patch.object(run_dashboard, 'ROOT', root), \
                 patch.object(run_dashboard, 'read_token', side_effect=AssertionError('credential read')) as token, \
                 patch.object(run_dashboard.logging, 'basicConfig') as log, \
                 patch.object(sys, 'path', list(sys.path)), \
@@ -75,7 +96,7 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(options['listen'], '127.0.0.1:8788')
         self.assertEqual(env['LEMON_PUBLIC_READ_ONLY'], '1')
         self.assertEqual(env['LEMON_INGEST_DB'],
-                         str(self.root.parent / 'LemonDashboard' / 'state' / 'ingestion.sqlite3'))
+                         str(root.parent / 'LemonDashboard' / 'state' / 'ingestion.sqlite3'))
         self.assertNotIn('LEMON_INGEST_TOKEN', env)
 
     def test_public_install_preflight_uses_readonly_uri_with_windows_path_characters(self):

@@ -108,3 +108,5 @@ python -B -m unittest discover -v
 ~~~
 
 See [Public synthetic dashboard](PUBLIC.md) for the separate port 8788 task and Funnel instructions.
+
+See [Drive migration and recovery](MIGRATION.md) for moving both tasks and data to a separate NTFS deployment root.

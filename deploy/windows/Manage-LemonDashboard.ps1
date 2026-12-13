@@ -3,11 +3,14 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory, Position=0)]
-    [ValidateSet('Install','Status','Start','Stop','Restart','Uninstall','Backup','SetToken')]
+    [ValidateSet('Install','Status','Start','Stop','Restart','Uninstall','Backup','SetToken','Initialize')]
     [string]$Action,
     [switch]$Public,
+    [string]$DeploymentRoot,
+    [switch]$PrepareOnly,
     [string]$PythonExe,
     [string]$SourceDatabase,
+    [string]$WriterCredentialSource,
     [string]$DeviceId,
     [string]$ExperimentId,
     [ValidateSet('synthetic','operator_provided','demonstration','unknown')]
@@ -15,11 +18,15 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$taskName = if ($Public) { 'LemonDashboardPublic' } else { 'LemonDashboard' }
+. (Join-Path $PSScriptRoot 'DeploymentPaths.ps1')
+$serviceFolder = if ($Public) { 'LemonDashboardPublic' } else { 'LemonDashboard' }
 $port = if ($Public) { 8788 } else { 8787 }
 $programData = [Environment]::GetFolderPath('CommonApplicationData')
-$root = Join-Path $programData $taskName
-$privateState = Join-Path $programData 'LemonDashboard\state'
+$base = if ($DeploymentRoot) { Get-LemonDeploymentRoot $DeploymentRoot } else { $programData }
+$custom = $base -ne $programData
+$taskName = Get-LemonTaskName $base $serviceFolder
+$root = Join-Path $base $serviceFolder
+$privateState = Join-Path $base 'LemonDashboard\state'
 $networkService = [Security.Principal.SecurityIdentifier]::new('S-1-5-20')
 $runner = Join-Path $root 'app\run_dashboard.py'
 $database = Join-Path $root 'state\ingestion.sqlite3'
@@ -48,20 +55,21 @@ function New-ProtectedDirectory([string]$Path, [ValidateSet('Read','Write','Admi
     [IO.FileSystemAclExtensions]::CreateDirectory($acl, $Path) | Out-Null
 }
 
-function Assert-ProtectedRoot {
-    $item = Get-Item -LiteralPath $root
+function Assert-ProtectedRoot([string]$Path = $root, [switch]$BaseOnly) {
+    $item = Get-Item -LiteralPath $Path
     if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         throw 'Deployment root must be a real directory.'
     }
-    $acl = Get-Acl -LiteralPath $root
+    $acl = Get-Acl -LiteralPath $Path
     if (-not $acl.AreAccessRulesProtected -or $acl.GetOwner([Security.Principal.SecurityIdentifier]) -notin @($admins,$system)) {
         throw 'Deployment root has unexpected ownership or inheritance.'
     }
     $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
-    if ($rules.Count -ne 3) { throw 'Deployment root has unexpected access rules.' }
+    $identities = if ($BaseOnly) { @($admins, $system) } else { @($admins, $system, $serviceSid) }
+    if ($rules.Count -ne $identities.Count) { throw 'Deployment root has unexpected access rules.' }
     foreach ($rule in $rules) {
         $expected = if ($rule.IdentityReference -eq $serviceSid) { 'ReadAndExecute,Synchronize' } else { 'FullControl' }
-        if ($rule.IdentityReference -notin @($admins,$system,$serviceSid) -or
+        if ($rule.IdentityReference -notin $identities -or
             $rule.AccessControlType -ne 'Allow' -or $rule.FileSystemRights -ne [Security.AccessControl.FileSystemRights]$expected) {
             throw 'Deployment root has unexpected access rules.'
         }
@@ -131,25 +139,78 @@ function Set-WriterToken {
     }
 }
 
-function Stop-Dashboard {
-    $task = Get-ScheduledTask -TaskName $taskName
-    Disable-ScheduledTask -TaskName $taskName | Out-Null
-    if ($task.State -eq 'Running') { Stop-ScheduledTask -TaskName $taskName }
-    for ($attempt=0; $attempt -lt 30; $attempt++) {
-        if (-not (Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort $port -State Listen -ErrorAction SilentlyContinue)) {
-            return
+function Import-WriterCredential([string]$Path) {
+    $item = Get-Item -LiteralPath $Path
+    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Expected a regular saved writer credential file.'
+    }
+    $encrypted = [IO.File]::ReadAllBytes($item.FullName)
+    $clear = [Security.Cryptography.ProtectedData]::Unprotect(
+        $encrypted, $null, [Security.Cryptography.DataProtectionScope]::LocalMachine)
+    try {
+        if ($clear.Length -lt 32 -or $clear.Length -gt 256 -or @($clear | Where-Object { $_ -lt 33 -or $_ -gt 126 }).Count) {
+            throw 'Saved writer credential is invalid.'
         }
+        [IO.File]::WriteAllBytes((Join-Path $root 'writer.dpapi'), $encrypted)
+    } finally {
+        [Array]::Clear($clear, 0, $clear.Length)
+    }
+}
+
+function Stop-Dashboard {
+    $before = Get-ScheduledTask -TaskName $taskName
+    Disable-ScheduledTask -TaskName $taskName | Out-Null
+    $task = Get-ScheduledTask -TaskName $taskName
+    if ($before.State -in @('Running','Queued') -or $task.State -in @('Running','Queued')) {
+        Stop-ScheduledTask -TaskName $taskName
+    }
+    for ($attempt=0; $attempt -lt 30; $attempt++) {
+        $current = Get-ScheduledTask -TaskName $taskName
+        if (-not $current.Settings.Enabled -and $current.State -eq 'Disabled' -and
+            -not (Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)) { return }
         Start-Sleep -Milliseconds 500
     }
-    throw "Port $port is still listening. Check for a running dashboard or another process."
+    throw "Task $taskName or port $port is still active. Check the dashboard before starting another instance."
 }
 
 function Start-Dashboard {
-    Enable-ScheduledTask -TaskName $taskName | Out-Null
-    Start-ScheduledTask -TaskName $taskName
+    $mutex = [Threading.Mutex]::new($false, "Global\LemonDashboard-Start-$port")
+    try {
+        try { $locked = $mutex.WaitOne([TimeSpan]::FromSeconds(20)) }
+        catch [Threading.AbandonedMutexException] { $locked = $true }
+        if (-not $locked) { throw "Another start is in progress for port $port." }
+        $siblings = Get-ScheduledTask -TaskName "$serviceFolder*" -ErrorAction SilentlyContinue |
+            Where-Object {
+                $_.TaskName -ne $taskName -and (Test-LemonServiceTaskName $_.TaskName $serviceFolder) -and
+                ($_.Settings.Enabled -or $_.State -ne 'Disabled')
+            }
+        if ($siblings) { throw "Disable the other $serviceFolder deployment before starting $taskName." }
+        $current = Get-ScheduledTask -TaskName $taskName
+        if ($current.Settings.Enabled -and $current.State -in @('Running','Queued')) { return }
+        if (Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue) {
+            throw "Port $port is already in use."
+        }
+        Enable-ScheduledTask -TaskName $taskName | Out-Null
+        try { Start-ScheduledTask -TaskName $taskName }
+        catch { Disable-ScheduledTask -TaskName $taskName | Out-Null; throw }
+    } finally {
+        if ($locked) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
+    }
 }
 
+if ($PrepareOnly -and $Action -ne 'Install') { throw '-PrepareOnly is only valid with Install.' }
+if ($WriterCredentialSource -and ($Public -or $Action -ne 'Install')) {
+    throw '-WriterCredentialSource applies only to private installation on the same Windows system.'
+}
+if ($Action -eq 'Initialize') {
+    if (-not $custom -or $Public) { throw 'Initialize requires an explicit custom deployment root.' }
+    if (-not (Test-Path -LiteralPath $base)) { New-ProtectedDirectory $base Admin }
+    Assert-ProtectedRoot -Path $base -BaseOnly
+    return
+}
 if ($Action -eq 'Install') {
+    if ($custom -and (Test-Path -LiteralPath $base)) { Assert-ProtectedRoot -Path $base -BaseOnly }
     if (Test-Path -LiteralPath $root) { throw "Deployment directory already exists: $root. Preserve it and see README.md." }
     if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) { throw 'Task already exists.' }
     if (-not $PythonExe -or (-not $Public -and -not $SourceDatabase)) { throw 'Install requires -PythonExe and private installs require -SourceDatabase.' }
@@ -174,6 +235,10 @@ if ($Action -eq 'Install') {
         if ($LASTEXITCODE -ne 0) { throw 'Public install requires the existing synthetic-only private database.' }
     }
 
+    if ($custom -and -not (Test-Path -LiteralPath $base)) {
+        New-ProtectedDirectory $base Admin
+        Assert-ProtectedRoot -Path $base -BaseOnly
+    }
     New-ProtectedDirectory $root Read
     Assert-ProtectedRoot
     New-ProtectedDirectory (Join-Path $root 'logs') Write
@@ -191,7 +256,7 @@ if ($Action -eq 'Install') {
         Copy-Item -LiteralPath (Join-Path $repo $relative) -Destination $target
     }
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'run_dashboard.py') -Destination $runner
-    & $python -I -B -m pip --isolated install --target (Join-Path $root 'packages') -r (Join-Path $app 'requirements.txt') 'waitress==3.0.2' tzdata
+    & $python -I -B -m pip --isolated install --no-cache-dir --target (Join-Path $root 'packages') -r (Join-Path $app 'requirements.txt') 'waitress==3.0.2' tzdata
     if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed.' }
     # pip can move files from its temporary directory. Normalize inherited ACLs.
     $icacls = Join-Path ([Environment]::SystemDirectory) 'icacls.exe'
@@ -206,7 +271,9 @@ if ($Action -eq 'Install') {
     @{device_id=$DeviceId; experiment_id=$ExperimentId; provenance=$Provenance} |
         ConvertTo-Json | Set-Content -LiteralPath (Join-Path $root 'config.json') -Encoding utf8
     Set-Content -LiteralPath (Join-Path $root 'python.path') -Value $python -Encoding utf8
-    if (-not $Public) { Set-WriterToken }
+    if (-not $Public) {
+        if ($WriterCredentialSource) { Import-WriterCredential $WriterCredentialSource } else { Set-WriterToken }
+    }
 
     $arguments = '-I -B "' + $runner + '"'
     if ($Public) { $arguments += ' public' }
@@ -219,23 +286,24 @@ if ($Action -eq 'Install') {
         RestartInterval = New-TimeSpan -Minutes 1
         MultipleInstances = 'IgnoreNew'
         StartWhenAvailable = $true
+        Disable = $true
     }
     $settings = New-ScheduledTaskSettingsSet @options
     Register-ScheduledTask -TaskName $taskName -Action $process -Principal $principal -Trigger $boot -Settings $settings | Out-Null
     try {
         if ($Public) { Set-PublicDatabaseAccess $true }
-        Start-Dashboard
+        if (-not $PrepareOnly) { Start-Dashboard }
     } catch {
-        if ($Public) {
-            # Keep a failed installation disabled and allow Uninstall to remove its ACL.
-            Disable-ScheduledTask -TaskName $taskName | Out-Null
-        }
+        # Keep a failed installation disabled for inspection.
+        Disable-ScheduledTask -TaskName $taskName | Out-Null
         throw
     }
-    Write-Output "Task created. Run Status to verify startup. Original database: $source"
+    Write-Output "Task created: $taskName. Deployment path: $root. Original database: $source"
+    if ($PrepareOnly) { Write-Output 'Task is disabled until Start is requested.' }
     return
 }
 
+if ($custom) { Assert-ProtectedRoot -Path $base -BaseOnly }
 Assert-ProtectedRoot
 switch ($Action) {
     'Status' {

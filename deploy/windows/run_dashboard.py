@@ -1,6 +1,7 @@
 """Task Scheduler entry point and SQLite backup utility."""
 from contextlib import closing
 import ctypes
+import hashlib
 from ctypes import wintypes
 import json
 import logging
@@ -63,6 +64,25 @@ def backup_database(source, destination):
             raise
 
 
+def database_manifest(database):
+    """Digest all committed batch records, including their original receive time."""
+    uri = Path(database).resolve(strict=True).as_uri() + '?mode=ro'
+    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
+        db.execute('BEGIN')
+        if db.execute('PRAGMA quick_check').fetchall() != [('ok',)]:
+            raise ValueError('SQLite integrity check failed')
+        digest = hashlib.sha256()
+        batches = 0
+        for row in db.execute("""
+            SELECT batch_id, device_id, experiment_id, dataset_provenance, date,
+                   revision, received_at_utc, snapshot_json
+            FROM daily_batches ORDER BY batch_id
+            """):
+            digest.update(json.dumps(row, ensure_ascii=True, separators=(',', ':')).encode() + b'\n')
+            batches += 1
+    return {'batches': batches, 'sha256': digest.hexdigest()}
+
+
 def check_public_database(database):
     uri = Path(database).resolve(strict=True).as_uri() + '?mode=ro'
     with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
@@ -116,6 +136,8 @@ if __name__ == '__main__':
     if len(sys.argv) == 4 and sys.argv[1] == 'backup':
         count = backup_database(sys.argv[2], sys.argv[3])
         print(f'SQLite backup verified: {count} batches.')
+    elif len(sys.argv) == 3 and sys.argv[1] == 'manifest':
+        print(json.dumps(database_manifest(sys.argv[2])))
     elif len(sys.argv) == 3 and sys.argv[1] == 'check-public':
         check_public_database(sys.argv[2])
     elif sys.argv[1:] == ['public']:
@@ -123,4 +145,4 @@ if __name__ == '__main__':
     elif len(sys.argv) == 1:
         raise SystemExit(serve())
     else:
-        raise SystemExit('Usage: run_dashboard.py [public | check-public DATABASE | backup SOURCE DESTINATION]')
+        raise SystemExit('Usage: run_dashboard.py [public | manifest DATABASE | check-public DATABASE | backup SOURCE DESTINATION]')
