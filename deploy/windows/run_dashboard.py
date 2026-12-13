@@ -1,0 +1,104 @@
+"""Task Scheduler entry point and SQLite backup utility."""
+from contextlib import closing
+import ctypes
+from ctypes import wintypes
+import json
+import logging
+from logging.handlers import RotatingFileHandler
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class Blob(ctypes.Structure):
+    _fields_ = [('size', wintypes.DWORD), ('data', ctypes.POINTER(ctypes.c_ubyte))]
+
+
+def read_token(path):
+    encrypted = path.read_bytes()
+    buffer = (ctypes.c_ubyte * len(encrypted)).from_buffer_copy(encrypted)
+    source, clear = Blob(len(buffer), buffer), Blob()
+    decrypt = ctypes.WinDLL('crypt32', use_last_error=True).CryptUnprotectData
+    decrypt.argtypes = [ctypes.POINTER(Blob), ctypes.c_void_p, ctypes.c_void_p,
+                        ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(Blob)]
+    decrypt.restype = wintypes.BOOL
+    if not decrypt(ctypes.byref(source), None, None, None, None, 1, ctypes.byref(clear)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    release = ctypes.WinDLL('kernel32').LocalFree
+    release.argtypes = [ctypes.c_void_p]
+    release.restype = ctypes.c_void_p
+    try:
+        return ctypes.string_at(clear.data, clear.size).decode('ascii')
+    finally:
+        ctypes.memset(clear.data, 0, clear.size)
+        release(clear.data)
+
+
+def backup_database(source, destination):
+    """Make a consistent copy without overwriting either input or an existing backup."""
+    source, destination = Path(source), Path(destination)
+    uri = source.resolve(strict=True).as_uri() + '?mode=ro'
+    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as original:
+        original.execute('SELECT 1 FROM daily_batches LIMIT 1').fetchone()
+        with destination.open('xb'):
+            pass
+        try:
+            deadline = time.monotonic() + 60
+
+            def check_time(*_):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('SQLite backup exceeded 60 seconds')
+
+            with closing(sqlite3.connect(destination)) as copy:
+                original.backup(copy, pages=128, progress=check_time)
+                if copy.execute('PRAGMA quick_check').fetchall() != [('ok',)]:
+                    raise ValueError('SQLite backup integrity check failed')
+                return copy.execute('SELECT COUNT(*) FROM daily_batches').fetchone()[0]
+        except BaseException:
+            destination.unlink(missing_ok=True)
+            raise
+
+
+def serve():
+    handler = RotatingFileHandler(ROOT / 'logs' / 'dashboard.log', maxBytes=5_000_000,
+                                  backupCount=3, encoding='utf-8')
+    logging.basicConfig(level=logging.INFO, handlers=[handler],
+                        format='%(asctime)s %(levelname)s %(name)s %(message)s')
+    try:
+        scope = json.loads((ROOT / 'config.json').read_text(encoding='utf-8-sig'))
+        for key in list(os.environ):
+            if key.startswith('LEMON_'):
+                del os.environ[key]
+        os.environ.update(
+            LEMON_MODE='direct', LEMON_INGEST_DB=str(ROOT / 'state' / 'ingestion.sqlite3'),
+            LEMON_INGEST_TOKEN=read_token(ROOT / 'writer.dpapi'),
+            LEMON_DEVICE_ID=scope['device_id'], LEMON_INGEST_DEVICE_ID=scope['device_id'],
+            LEMON_EXPERIMENT_ID=scope['experiment_id'], LEMON_INGEST_EXPERIMENT_ID=scope['experiment_id'],
+            LEMON_DATA_PROVENANCE=scope['provenance'], LEMON_INGEST_DATASET_PROVENANCE=scope['provenance'])
+        sys.path[:0] = [str(ROOT / 'app'), str(ROOT / 'packages')]
+        try:
+            from server import app
+        finally:
+            os.environ.pop('LEMON_INGEST_TOKEN', None)
+        from waitress import serve as waitress_serve
+        logging.info('Starting dashboard on 127.0.0.1:8787')
+        waitress_serve(app, listen='127.0.0.1:8787', max_request_body_size=1_000_000,
+                       expose_tracebacks=False)
+        logging.error('Waitress returned unexpectedly')
+    except Exception as exc:
+        logging.error('Dashboard startup or runtime failure (%s)', type(exc).__name__)
+    return 1
+
+
+if __name__ == '__main__':
+    if len(sys.argv) == 4 and sys.argv[1] == 'backup':
+        count = backup_database(sys.argv[2], sys.argv[3])
+        print(f'SQLite backup verified: {count} batches.')
+    elif len(sys.argv) == 1:
+        raise SystemExit(serve())
+    else:
+        raise SystemExit('Usage: run_dashboard.py [backup SOURCE DESTINATION]')
