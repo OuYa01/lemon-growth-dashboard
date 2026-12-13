@@ -250,7 +250,8 @@ Invoke-LemonCutover -StopOld {
         }
         if ($service.Public) { $options.Public = $true } else {
             $options.SourceDatabase = $sourceDB
-            $options.WriterCredentialSource = Join-Path $legacy 'LemonDashboard\writer.dpapi'
+            $oldCredential = Join-Path $legacy 'LemonDashboard\writer.dpapi'
+            if (Test-Path -LiteralPath $oldCredential) { $options.WriterCredentialSource = $oldCredential }
         }
         & $cutover.newManager Install @options
         foreach ($log in (HistoryFiles $service.Folder 'logs' 'dashboard.log*')) {
@@ -264,7 +265,8 @@ Invoke-LemonCutover -StopOld {
     Assert-SameManifest $cutover.manifest $destDB
     $oldToken = Join-Path $legacy 'LemonDashboard\writer.dpapi'
     $newToken = Join-Path $destination 'LemonDashboard\writer.dpapi'
-    if ((Get-FileHash -LiteralPath $oldToken).Hash -cne (Get-FileHash -LiteralPath $newToken).Hash) {
+    if ((Test-Path -LiteralPath $oldToken) -and
+        (Get-FileHash -LiteralPath $oldToken).Hash -cne (Get-FileHash -LiteralPath $newToken).Hash) {
         throw 'Saved credential was not preserved exactly.'
     }
     $backupDir = Join-Path $destination 'LemonDashboard\backups'

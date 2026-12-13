@@ -1,6 +1,7 @@
 """Authenticated, append-only ingestion of v3 daily snapshots."""
 from contextlib import closing
 from datetime import datetime, timezone
+from email.header import decode_header, HeaderParseError
 import hmac
 import json
 import os
@@ -14,6 +15,7 @@ import daily_contract as contract
 
 SCOPE = ('device_id', 'experiment_id', 'dataset_provenance')
 MAX_BYTES = 1_000_000
+TAILNET_CAPABILITY = 'citrus-monitor.local/cap/ingest'
 DEFAULT_DB = Path(__file__).resolve().parent / 'runtime' / 'ingestion.sqlite3'
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS daily_batches (
@@ -109,14 +111,46 @@ def error(code, status):
     return jsonify(ok=False, code=code), status
 
 
+def tailnet_scopes(req):
+    """Accept only exact scope grants forwarded by the trusted loopback Serve proxy."""
+    if req.remote_addr not in ('127.0.0.1', '::1'):
+        return []
+    raw = req.headers.get('Tailscale-App-Capabilities', '')
+    if not raw or len(raw) > 8192:
+        return []
+    try:
+        if raw.startswith('=?'):
+            raw = ''.join(part.decode('ascii') if isinstance(part, bytes) else part
+                          for part, _ in decode_header(raw))
+        capabilities = contract.loads(raw)
+        scopes = capabilities.get(TAILNET_CAPABILITY) if isinstance(capabilities, dict) else None
+        if not isinstance(scopes, list):
+            return []
+        for scope in scopes:
+            contract.fields(scope, set(SCOPE))
+            contract.identifier(scope['device_id'])
+            contract.identifier(scope['experiment_id'])
+            if scope['dataset_provenance'] not in ('synthetic', 'operator_provided'):
+                return []
+        return scopes
+    except (ValueError, HeaderParseError, RecursionError):
+        return []
+
+
 def register_ingestion(app, environ=None):
     env = os.environ if environ is None else environ
-    token = env.get('LEMON_INGEST_TOKEN')
-    if token is None:
-        return
-    if not 32 <= len(token) <= 256 or not token.isascii():
-        raise ValueError('LEMON_INGEST_TOKEN must contain 32–256 ASCII characters')
-    token_bytes = token.encode()
+    auth = env.get('LEMON_INGEST_AUTH', 'token')
+    if auth not in ('token', 'tailnet'):
+        raise ValueError('Unknown ingestion authentication mode')
+    tailnet = auth == 'tailnet'
+    token_bytes = None
+    if not tailnet:
+        token = env.get('LEMON_INGEST_TOKEN')
+        if token is None:
+            return
+        if not 32 <= len(token) <= 256 or not token.isascii():
+            raise ValueError('LEMON_INGEST_TOKEN must contain 32–256 ASCII characters')
+        token_bytes = token.encode()
     scope = {key: env.get(f'LEMON_INGEST_{key.upper()}') for key in SCOPE}
     contract.identifier(scope['device_id'])
     contract.identifier(scope['experiment_id'])
@@ -125,13 +159,16 @@ def register_ingestion(app, environ=None):
     db_path = Path(env.get('LEMON_INGEST_DB', DEFAULT_DB))
     private_db = Path(env['LEMON_EXPERIMENT_DB']) if env.get('LEMON_EXPERIMENT_DB') else None
     if private_db is not None:
-        from scope_store import token_digest, writer_scope
+        from scope_store import readers, scope_identifier, token_digest, writer_scope
 
         if db_path.resolve() == private_db.resolve():
             raise ValueError('Private experiments require a separate database')
 
     @app.post('/api/ingest')
     def ingest():
+        grants = tailnet_scopes(request) if tailnet else []
+        if tailnet and not grants:
+            return error('unauthorized', 401)
         if request.mimetype != 'application/json':
             return error('unsupported_media_type', 415)
         if request.content_length is None:
@@ -140,7 +177,7 @@ def register_ingestion(app, environ=None):
             return error('payload_too_large', 413)
         try:
             envelope = contract.loads(request.get_data(cache=False).decode('utf-8'))
-            contract.fields(envelope, {'op', 'token', 'snapshot'})
+            contract.fields(envelope, {'op', 'snapshot'} if tailnet else {'op', 'token', 'snapshot'})
             if envelope['op'] != 'submit_daily':
                 return error('invalid_request', 400)
         except RequestEntityTooLarge:
@@ -148,29 +185,43 @@ def register_ingestion(app, environ=None):
         except (BadRequest, ValueError, RecursionError):
             return error('invalid_request', 400)
 
-        supplied = envelope['token']
-        if not isinstance(supplied, str) or not supplied.isascii() or not 32 <= len(supplied) <= 256:
-            return error('unauthorized', 401)
         target, allowed, digest = db_path, scope, None
-        if not hmac.compare_digest(supplied.encode(), token_bytes):
-            if private_db is None:
+        if not tailnet:
+            supplied = envelope['token']
+            if not isinstance(supplied, str) or not supplied.isascii() or not 32 <= len(supplied) <= 256:
                 return error('unauthorized', 401)
-            digest = token_digest(supplied)
-            try:
-                allowed = writer_scope(private_db, digest)
-            except (OSError, sqlite3.Error):
-                return error('storage_error', 503)
-            if allowed is None:
-                return error('unauthorized', 401)
-            if allowed == scope:
-                return error('unauthorized', 403)
-            target = private_db
+            if not hmac.compare_digest(supplied.encode(), token_bytes):
+                if private_db is None:
+                    return error('unauthorized', 401)
+                digest = token_digest(supplied)
+                try:
+                    allowed = writer_scope(private_db, digest)
+                except (OSError, sqlite3.Error):
+                    return error('storage_error', 503)
+                if allowed is None:
+                    return error('unauthorized', 401)
+                if allowed == scope:
+                    return error('unauthorized', 403)
+                target = private_db
         try:
             batch = contract.validate_payload(envelope['snapshot'])
             if batch['revision'] > (1 << 63) - 1:
                 raise ValueError('Revision exceeds SQLite integer range')
         except ValueError:
             return error('invalid_payload', 400)
+        if tailnet:
+            allowed = {key: batch[key] for key in SCOPE}
+            if allowed not in grants:
+                return error('unauthorized', 403)
+            if allowed != scope:
+                if private_db is None:
+                    return error('unauthorized', 403)
+                try:
+                    if scope_identifier(allowed) not in readers(private_db, include_all=True):
+                        return error('unauthorized', 403)
+                except (OSError, ValueError, sqlite3.Error):
+                    return error('storage_error', 503)
+                target = private_db
         if any(batch[key] != value for key, value in allowed.items()):
             return error('unauthorized', 403)
         try:

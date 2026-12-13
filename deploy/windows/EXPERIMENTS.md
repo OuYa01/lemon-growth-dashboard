@@ -1,5 +1,10 @@
 # Private experiment scopes
 
+Use the [Tailscale ingestion procedure](TAILNET_INGESTION.md) on the
+laboratory Windows services. The writer-token commands below are for
+legacy token-mode deployments. For the Windows dashboard, use
+CreateExperiment and manage write access in tailnet policy.
+
 The original synthetic scope and DPAPI writer stay on the existing database.
 The public service continues to use that database and its pinned synthetic
 scope. Additional experiments, their writer digests, and approved research

@@ -136,14 +136,13 @@ class DeploymentTests(unittest.TestCase):
         with closing(sqlite3.connect(self.source)) as db:
             self.assertEqual(db.execute('PRAGMA journal_mode').fetchone()[0], 'wal')
 
-    def test_service_uses_loopback_and_clears_secret_before_serving(self):
+    def test_private_service_uses_loopback_and_does_not_read_the_legacy_writer(self):
         import os
         import sys
         from types import SimpleNamespace
         (self.root / 'logs').mkdir()
         (self.root / 'config.json').write_text(
             '{"device_id":"demo","experiment_id":"run","provenance":"synthetic"}', encoding='utf-8')
-        dummy = 'x' * 32
         app = object()
 
         observed = []
@@ -152,12 +151,12 @@ class DeploymentTests(unittest.TestCase):
             observed.append((application, options, dict(os.environ)))
 
         with patch.object(run_dashboard, 'ROOT', self.root), \
-                patch.object(run_dashboard, 'read_token', return_value=dummy), \
+                patch.object(run_dashboard, 'read_token', side_effect=AssertionError('legacy token read')), \
                 patch.object(run_dashboard.logging, 'basicConfig') as log, \
                 patch.object(sys, 'path', list(sys.path)), \
                 patch.dict(sys.modules, {'server': SimpleNamespace(app=app),
                                          'waitress': SimpleNamespace(serve=listener)}), \
-                patch.dict(os.environ, {'LEMON_CSV': 'unrelated'}, clear=True):
+                patch.dict(os.environ, {'LEMON_CSV': 'unrelated', 'LEMON_INGEST_TOKEN': 'ignored'}, clear=True):
             try:
                 self.assertEqual(run_dashboard.serve(), 1)
             finally:
@@ -169,6 +168,7 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(options['max_request_body_size'], 1_000_000)
         self.assertNotIn('LEMON_INGEST_TOKEN', environ)
         self.assertEqual(environ['LEMON_MODE'], 'direct')
+        self.assertEqual(environ['LEMON_INGEST_AUTH'], 'tailnet')
         self.assertNotIn('LEMON_CSV', environ)
 
 

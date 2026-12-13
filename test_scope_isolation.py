@@ -1,5 +1,7 @@
 """Exercise experiment separation using only temporary SQLite databases."""
 from contextlib import closing
+from email.header import Header
+import json
 import importlib.util
 import os
 from pathlib import Path
@@ -36,9 +38,9 @@ class ExperimentIsolation(unittest.TestCase):
         self.research = change_writer(self.additional, 'create', RESEARCH, token_digest(RESEARCH_WRITER),
                                       reader_logins=[RESEARCH_LOGIN])
 
-    def dashboard(self, *, public=False, dir_config=None):
+    def dashboard(self, *, public=False, dir_config=None, auth='token'):
         env = {f'LEMON_INGEST_{key.upper()}': value for key, value in SCOPE.items()}
-        env.update(LEMON_MODE='direct', LEMON_PUBLIC_READ_ONLY=str(int(public)), LEMON_INGEST_TOKEN=TOKEN,
+        env.update(LEMON_MODE='direct', LEMON_INGEST_AUTH=auth, LEMON_PUBLIC_READ_ONLY=str(int(public)), LEMON_INGEST_TOKEN=TOKEN,
                    LEMON_INGEST_DB=str(self.original), LEMON_EXPERIMENT_DB=str(dir_config or self.additional),
                    LEMON_DEVICE_ID=SCOPE['device_id'], LEMON_EXPERIMENT_ID=SCOPE['experiment_id'],
                    LEMON_DATA_PROVENANCE=SCOPE['dataset_provenance'])
@@ -143,6 +145,52 @@ class ExperimentIsolation(unittest.TestCase):
             change_writer(self.additional, 'create', other, token_digest(RESEARCH_WRITER),
                           reader_logins=[RESEARCH_LOGIN])
         self.assertEqual(set(readers(self.additional, RESEARCH_LOGIN)), {self.trial, self.research})
+
+    def test_tailnet_mode_requires_proxy_grant_and_exact_registered_scope(self):
+        client = self.dashboard(auth='tailnet')
+        value = batch(**TRIAL)
+        raw = json.dumps({ingestion.TAILNET_CAPABILITY: [TRIAL]})
+        header = {'Tailscale-App-Capabilities': raw}
+        body = {'op': 'submit_daily', 'snapshot': value}
+        call = lambda **options: client.post('/api/ingest', json=body, **options)
+        self.assertEqual(call().status_code, 401)
+        self.assertEqual(self.post(TRIAL_WRITER, value, client=client).status_code, 401)
+        self.assertEqual(call(headers={'Tailscale-User-Login': RESEARCH_LOGIN}).status_code, 401)
+        self.assertEqual(call(headers=header, environ_overrides={'REMOTE_ADDR': '192.0.2.10'}).status_code, 401)
+        for malformed in ('{', '[]', json.dumps({ingestion.TAILNET_CAPABILITY: ['*']})):
+            self.assertEqual(call(headers={'Tailscale-App-Capabilities': malformed}).status_code, 401)
+        self.assertEqual(client.post('/api/ingest', headers=header, json={**body, 'token': TOKEN}).status_code, 400)
+        unknown = {**TRIAL, 'experiment_id': 'not-provisioned'}
+        for denied in (RESEARCH, SCOPE, {**TRIAL, 'device_id': 'other-device'}):
+            wrong = {**body, 'snapshot': batch(**denied)}
+            self.assertEqual(client.post('/api/ingest', json=wrong, headers=header).status_code, 403)
+        unknown_headers = {'Tailscale-App-Capabilities': json.dumps({ingestion.TAILNET_CAPABILITY: [unknown]})}
+        self.assertEqual(client.post('/api/ingest', json={**body, 'snapshot': batch(**unknown)},
+                                     headers=unknown_headers).status_code, 403)
+        encoded = {'Tailscale-App-Capabilities': Header(raw, 'utf-8').encode(linesep=' ')}
+        first = call(headers=encoded)
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(first.json['batch_id'], value['batch_id'])
+        self.assertEqual(call(headers=header).json, first.json)
+        self.assertEqual(self.public.post('/api/ingest', json=body, headers=header).status_code, 404)
+        self.assertFalse(self.original.exists())
+        self.assertEqual(run_dashboard.database_manifest(self.additional)['batches'], 1)
+
+    def test_tokenless_provision_and_legacy_replay_keep_stores_separate(self):
+        new_scope = {**TRIAL, 'experiment_id': 'tokenless'}
+        change_writer(self.additional, 'provision', new_scope)
+        self.assertIn(new_scope, readers(self.additional).values())
+        legacy_value = batch()
+        prior = self.post(TOKEN, legacy_value)
+        before = run_dashboard.database_manifest(self.original)
+        auth = self.dashboard(auth='tailnet')
+        header = {'Tailscale-App-Capabilities': json.dumps({ingestion.TAILNET_CAPABILITY: [SCOPE, new_scope]})}
+        replay = auth.post('/api/ingest', json={'op': 'submit_daily', 'snapshot': legacy_value}, headers=header)
+        self.assertEqual(replay.json, prior.json)
+        self.assertEqual(run_dashboard.database_manifest(self.original), before)
+        fresh = auth.post('/api/ingest', json={'op': 'submit_daily', 'snapshot': batch(**new_scope)}, headers=header)
+        self.assertEqual(fresh.status_code, 200)
+        self.assertEqual(run_dashboard.database_manifest(self.additional)['batches'], 1)
 
     def test_backup_restore_preserves_data_and_grants_and_refuses_overwrite(self):
         self.post(RESEARCH_WRITER, batch(**RESEARCH))

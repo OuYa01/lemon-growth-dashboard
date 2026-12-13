@@ -160,6 +160,11 @@ same port remains enabled. Use the manager for operations on either deployment.
 
 ## Recover after formatting C:
 
+Current releases use the [Tailscale ingest grant](TAILNET_INGESTION.md).
+Verify the new workstation's exact Tailscale addresses and restore
+capability forwarding before restarting Pi uploads. Legacy DPAPI writer
+instructions below are relevant only when rolling back to token-mode code.
+
 1. Restore E: in Windows Disk Management and verify the NTFS data. Reinstall
    PowerShell 7, Git for Windows, all-users CPython 3.13 with pip, and
    Tailscale using the approved installers. Sign into the approved tailnet,
@@ -224,7 +229,7 @@ if (Test-Path -LiteralPath $sourceExperiments) {
 ~~~powershell
 tailscale status
 tailscale serve status
-tailscale serve --bg --https=443 http://127.0.0.1:8787
+tailscale serve --bg --https=443 --accept-app-caps=citrus-monitor.local/cap/ingest http://127.0.0.1:8787
 # After verifying private HTTPS and checking the synthetic public scope:
 tailscale funnel --bg --https=8443 http://127.0.0.1:8788
 ~~~

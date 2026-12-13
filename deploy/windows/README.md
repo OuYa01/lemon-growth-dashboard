@@ -1,5 +1,10 @@
 # Windows boot deployment
 
+For the current Windows receiver, follow the
+[Tailscale ingestion procedure](TAILNET_INGESTION.md). The receiver uses
+the private Serve capability grant. Old DPAPI files can remain for
+rollback to the previous software.
+
 This kit creates the LemonDashboard startup task under NT AUTHORITY\LocalService
 with limited privileges and no interactive logon. After a failure, Task
 Scheduler retries up to ten times at one-minute intervals. Waitress listens

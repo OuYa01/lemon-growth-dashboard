@@ -4,7 +4,7 @@
 param(
     [Parameter(Mandatory, Position=0)]
     [ValidateSet('Install','Status','Start','Stop','Restart','Uninstall','Backup','SetToken','Initialize',
-                 'UpgradePrivate','CreateWriter','RotateWriter','RevokeWriter','SetReaders','BackupExperiments','RestoreExperiments')]
+                 'UpgradePrivate','CreateExperiment','CreateWriter','RotateWriter','RevokeWriter','SetReaders','BackupExperiments','RestoreExperiments')]
     [string]$Action,
     [switch]$Public,
     [string]$DeploymentRoot,
@@ -113,7 +113,7 @@ function Set-PublicDatabaseAccess([bool]$Enable) {
     Set-Acl -LiteralPath $privateState -AclObject $acl
 }
 
-if ($Public -and $Action -in @('Backup','SetToken','UpgradePrivate','CreateWriter','RotateWriter',
+if ($Public -and $Action -in @('Backup','SetToken','UpgradePrivate','CreateExperiment','CreateWriter','RotateWriter',
                                'RevokeWriter','SetReaders','BackupExperiments','RestoreExperiments')) {
     throw 'Run this action on the private instance without -Public.'
 }
@@ -325,7 +325,7 @@ if ($Action -eq 'Install') {
         ConvertTo-Json | Set-Content -LiteralPath (Join-Path $root 'config.json') -Encoding utf8
     Set-Content -LiteralPath (Join-Path $root 'python.path') -Value $python -Encoding utf8
     if (-not $Public) {
-        if ($WriterCredentialSource) { Import-WriterCredential $WriterCredentialSource } else { Set-WriterToken }
+        if ($WriterCredentialSource) { Import-WriterCredential $WriterCredentialSource }
     }
 
     $arguments = '-I -B "' + $runner + '"'
@@ -392,9 +392,9 @@ switch ($Action) {
         }
         Write-Output "Private dashboard upgraded. Previous application: $previous"
     }
-    { $_ -in @('CreateWriter','RotateWriter','RevokeWriter','SetReaders') } {
+    { $_ -in @('CreateExperiment','CreateWriter','RotateWriter','RevokeWriter','SetReaders') } {
         Initialize-ExperimentState
-        $verb = @{ CreateWriter='create'; RotateWriter='rotate'; RevokeWriter='revoke'; SetReaders='readers' }[$Action]
+        $verb = @{ CreateExperiment='provision'; CreateWriter='create'; RotateWriter='rotate'; RevokeWriter='revoke'; SetReaders='readers' }[$Action]
         if (-not $DeviceId -or -not $ExperimentId -or -not $PSBoundParameters.ContainsKey('Provenance')) {
             throw 'Explicit device, experiment and provenance are required.'
         }
@@ -447,7 +447,8 @@ switch ($Action) {
         if ($Public) {
             Write-Output "Public task and its database access removed. Public logs retained in $root."
         } else {
-            Remove-Item -LiteralPath (Join-Path $root 'writer.dpapi')
+            $saved = Join-Path $root 'writer.dpapi'
+            if (Test-Path -LiteralPath $saved) { Remove-Item -LiteralPath $saved }
             Write-Output "Task and saved writer token removed. Database, logs and backups retained in $root."
         }
     }

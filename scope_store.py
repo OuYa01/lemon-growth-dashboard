@@ -89,21 +89,21 @@ def change_writer(path, action, scope, digest=None, *, reader_logins=()):
     key = scope_identifier(scope)
     logins = list(reader_logins)
     validate_readers(logins)
-    if (action not in ('create', 'rotate', 'revoke', 'readers')
-            or (action in ('revoke', 'readers')) != (digest is None)
+    if (action not in ('create', 'provision', 'rotate', 'revoke', 'readers')
+            or (action in ('revoke', 'readers', 'provision')) != (digest is None)
             or (scope[SCOPE[2]] == 'synthetic' and (logins or action == 'readers'))
-            or (logins and action not in ('create', 'readers'))
-            or (action == 'create' and scope[SCOPE[2]] == 'operator_provided' and not logins)):
+            or (logins and action not in ('create', 'provision', 'readers'))
+            or (action in ('create', 'provision') and scope[SCOPE[2]] == 'operator_provided' and not logins)):
         raise ValueError('Invalid writer or reader operation')
     if digest is not None:
         contract.digest(digest)
-    if not path.parent.is_dir() or (action != 'create' and not path.is_file()):
+    if not path.parent.is_dir() or (action not in ('create', 'provision') and not path.is_file()):
         raise ValueError('Expected the existing private experiment storage')
     with closing(sqlite3.connect(path, isolation_level=None, timeout=5)) as db, db:
         db.execute('BEGIN IMMEDIATE')
         db.execute(GRANTS)
         db.execute(SCHEMA)
-        if action == 'create':
+        if action in ('create', 'provision'):
             db.execute('INSERT INTO experiment_writers VALUES (?, ?, ?, ?, ?, ?)',
                        (key, *(scope[k] for k in SCOPE), digest, json.dumps(sorted(logins))))
         elif action == 'readers':

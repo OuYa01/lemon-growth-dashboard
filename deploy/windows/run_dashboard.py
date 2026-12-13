@@ -164,15 +164,12 @@ def serve(*, public=False):
             os.environ['LEMON_PUBLIC_READ_ONLY'] = '1'
         else:
             os.environ['LEMON_EXPERIMENT_DB'] = str(ROOT / 'experiment-state' / 'experiments.sqlite3')
-            os.environ.update(LEMON_INGEST_TOKEN=read_token(ROOT / 'writer.dpapi'),
+            os.environ.update(LEMON_INGEST_AUTH='tailnet',
                               LEMON_INGEST_DEVICE_ID=scope['device_id'],
                               LEMON_INGEST_EXPERIMENT_ID=scope['experiment_id'],
                               LEMON_INGEST_DATASET_PROVENANCE=scope['provenance'])
         sys.path[:0] = [str(ROOT / 'app'), str(ROOT / 'packages')]
-        try:
-            from server import app
-        finally:
-            os.environ.pop('LEMON_INGEST_TOKEN', None)
+        from server import app
         from waitress import serve as waitress_serve
         logging.info('Starting dashboard on 127.0.0.1:%d', port)
         waitress_serve(app, listen=f'127.0.0.1:{port}', max_request_body_size=1024 if public else 1_000_000,
