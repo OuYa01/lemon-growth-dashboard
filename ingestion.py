@@ -30,13 +30,18 @@ CREATE TABLE IF NOT EXISTS daily_batches (
 """
 
 
-def commit_snapshot(db_path, batch):
+def commit_snapshot(db_path, batch, *, writer_digest=None):
     """Serialize guard checks and insert under one SQLite write transaction."""
     snapshot = json.dumps(batch, sort_keys=True, separators=(',', ':'), allow_nan=False)
     scope_day = tuple(batch[key] for key in (*SCOPE, 'date'))
     db_path.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(db_path, timeout=5, isolation_level=None)) as db, db:
         db.execute('BEGIN IMMEDIATE')
+        if writer_digest is not None:
+            from scope_store import authorized_scope
+
+            if authorized_scope(db, writer_digest) != {key: batch[key] for key in SCOPE}:
+                return 'unauthorized'
         db.execute(SCHEMA)
         previous = db.execute('SELECT snapshot_json FROM daily_batches WHERE batch_id = ?',
                               (batch['batch_id'],)).fetchone()
@@ -118,6 +123,12 @@ def register_ingestion(app, environ=None):
     if scope['dataset_provenance'] not in contract.PROVENANCE:
         raise ValueError('Set LEMON_INGEST_DATASET_PROVENANCE to a v3 provenance value')
     db_path = Path(env.get('LEMON_INGEST_DB', DEFAULT_DB))
+    private_db = Path(env['LEMON_EXPERIMENT_DB']) if env.get('LEMON_EXPERIMENT_DB') else None
+    if private_db is not None:
+        from scope_store import token_digest, writer_scope
+
+        if db_path.resolve() == private_db.resolve():
+            raise ValueError('Private experiments require a separate database')
 
     @app.post('/api/ingest')
     def ingest():
@@ -138,23 +149,38 @@ def register_ingestion(app, environ=None):
             return error('invalid_request', 400)
 
         supplied = envelope['token']
-        if (not isinstance(supplied, str) or not supplied.isascii() or not 32 <= len(supplied) <= 256
-                or not hmac.compare_digest(supplied.encode(), token_bytes)):
+        if not isinstance(supplied, str) or not supplied.isascii() or not 32 <= len(supplied) <= 256:
             return error('unauthorized', 401)
+        target, allowed, digest = db_path, scope, None
+        if not hmac.compare_digest(supplied.encode(), token_bytes):
+            if private_db is None:
+                return error('unauthorized', 401)
+            digest = token_digest(supplied)
+            try:
+                allowed = writer_scope(private_db, digest)
+            except (OSError, sqlite3.Error):
+                return error('storage_error', 503)
+            if allowed is None:
+                return error('unauthorized', 401)
+            if allowed == scope:
+                return error('unauthorized', 403)
+            target = private_db
         try:
             batch = contract.validate_payload(envelope['snapshot'])
             if batch['revision'] > (1 << 63) - 1:
                 raise ValueError('Revision exceeds SQLite integer range')
         except ValueError:
             return error('invalid_payload', 400)
-        if any(batch[key] != value for key, value in scope.items()):
+        if any(batch[key] != value for key, value in allowed.items()):
             return error('unauthorized', 403)
         try:
-            conflict = commit_snapshot(db_path, batch)
+            conflict = commit_snapshot(target, batch, writer_digest=digest)
         except (OSError, sqlite3.Error):
             return error('storage_error', 503)
+        if conflict == 'unauthorized':
+            return error(conflict, 401)
         if conflict:
             return error(conflict, 409)
-        return jsonify(ok=True, v=3, status='committed', **scope, date=batch['date'],
+        return jsonify(ok=True, v=3, status='committed', **allowed, date=batch['date'],
                        batch_id=batch['batch_id'], revision=batch['revision'],
                        rows=len(batch['measurements']))

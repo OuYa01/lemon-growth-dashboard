@@ -2,6 +2,7 @@
 from contextlib import closing
 import ctypes
 import hashlib
+import getpass
 from ctypes import wintypes
 import json
 import logging
@@ -11,6 +12,9 @@ from pathlib import Path
 import sqlite3
 import sys
 import time
+from uuid import uuid4
+import re
+import warnings
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -80,6 +84,10 @@ def database_manifest(database):
             """):
             digest.update(json.dumps(row, ensure_ascii=True, separators=(',', ':')).encode() + b'\n')
             batches += 1
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name = 'experiment_writers' AND type = 'table'").fetchone():
+            digest.update(b'experiment writer registry\n')
+            for row in db.execute('SELECT * FROM experiment_writers ORDER BY scope_id'):
+                digest.update(json.dumps(row, ensure_ascii=True, separators=(',', ':')).encode() + b'\n')
     return {'batches': batches, 'sha256': digest.hexdigest()}
 
 
@@ -91,6 +99,48 @@ def check_public_database(database):
             raise ValueError('Public deployment requires a rollback-journal database; see PUBLIC.md')
         if db.execute("SELECT 1 FROM daily_batches WHERE dataset_provenance <> 'synthetic' LIMIT 1").fetchone():
             raise ValueError('Public deployment requires a synthetic-only database')
+
+
+def restore_experiments(source, destination):
+    from scope_store import verify_store
+
+    destination = Path(destination)
+    staging = destination.with_name(f'.restore-{uuid4().hex}.sqlite3')
+    try:
+        backup_database(source, staging)
+        verify_store(staging)
+        # Publish a verified file without overwriting an existing database.
+        os.link(staging, destination)
+    finally:
+        staging.unlink(missing_ok=True)
+
+
+def load_admin_modules():
+    app = ROOT / 'app'
+    source = app if (app / 'scope_store.py').is_file() else Path(__file__).resolve().parents[2]
+    sys.path[:0] = [str(source), str(ROOT / 'packages')]
+
+
+def manage_writer(action, device, experiment, provenance, *reader_logins):
+    from scope_store import change_writer, scope_identifier, token_digest
+
+    scope = {'device_id': device, 'experiment_id': experiment, 'dataset_provenance': provenance}
+    scope_identifier(scope)
+    legacy = json.loads((ROOT / 'config.json').read_text(encoding='utf-8-sig'))
+    if (device, experiment, provenance) == (legacy['device_id'], legacy['experiment_id'], legacy['provenance']):
+        raise ValueError('Use legacy writer management for the default scope')
+    digest = None
+    if action in ('create', 'rotate'):
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', getpass.GetPassWarning)
+            token = getpass.getpass('New writer token (64 lowercase hex characters): ')
+            if not re.fullmatch(r'[0-9a-f]{64}', token):
+                raise ValueError('Use a fresh 32-byte random writer token in lowercase hex')
+            digest = token_digest(token)
+        if digest == token_digest(read_token(ROOT / 'writer.dpapi')):
+            raise ValueError('Generate a different writer for this scope')
+    change_writer(ROOT / 'experiment-state' / 'experiments.sqlite3', action, scope, digest,
+                  reader_logins=reader_logins)
 
 
 def serve(*, public=False):
@@ -113,6 +163,7 @@ def serve(*, public=False):
         if public:
             os.environ['LEMON_PUBLIC_READ_ONLY'] = '1'
         else:
+            os.environ['LEMON_EXPERIMENT_DB'] = str(ROOT / 'experiment-state' / 'experiments.sqlite3')
             os.environ.update(LEMON_INGEST_TOKEN=read_token(ROOT / 'writer.dpapi'),
                               LEMON_INGEST_DEVICE_ID=scope['device_id'],
                               LEMON_INGEST_EXPERIMENT_ID=scope['experiment_id'],
@@ -140,9 +191,24 @@ if __name__ == '__main__':
         print(json.dumps(database_manifest(sys.argv[2])))
     elif len(sys.argv) == 3 and sys.argv[1] == 'check-public':
         check_public_database(sys.argv[2])
+    elif len(sys.argv) == 4 and sys.argv[1] == 'restore-experiments':
+        load_admin_modules()
+        try:
+            restore_experiments(*sys.argv[2:])
+        except (OSError, ValueError, sqlite3.Error):
+            print('Restore refused. Check the source and use a fresh private destination.', file=sys.stderr)
+            raise SystemExit(2)
+    elif len(sys.argv) >= 6 and sys.argv[1] == 'writer':
+        load_admin_modules()
+        try:
+            manage_writer(*sys.argv[2:])
+        except (OSError, ValueError, KeyError, sqlite3.Error, getpass.GetPassWarning, EOFError):
+            print('Writer operation refused. Check the scope, protected store and secure console.', file=sys.stderr)
+            raise SystemExit(2)
+        print('Experiment access updated.')
     elif sys.argv[1:] == ['public']:
         raise SystemExit(serve(public=True))
     elif len(sys.argv) == 1:
         raise SystemExit(serve())
     else:
-        raise SystemExit('Usage: run_dashboard.py [public | manifest DATABASE | check-public DATABASE | backup SOURCE DESTINATION]')
+        raise SystemExit('Usage: run_dashboard.py [public | manifest DATABASE | check-public DATABASE | backup SOURCE DESTINATION | restore-experiments SOURCE DESTINATION | writer ACTION DEVICE EXPERIMENT PROVENANCE]')

@@ -85,7 +85,7 @@ class DeploymentTests(unittest.TestCase):
                 patch.object(sys, 'path', list(sys.path)), \
                 patch.dict(sys.modules, {'server': SimpleNamespace(app=object()),
                                          'waitress': SimpleNamespace(serve=listener)}), \
-                patch.dict(os.environ, {'LEMON_INGEST_TOKEN': 'dummy'}, clear=True):
+                patch.dict(os.environ, {'LEMON_INGEST_TOKEN': 'dummy', 'LEMON_EXPERIMENT_DB': 'private'}, clear=True):
             try:
                 self.assertEqual(run_dashboard.serve(public=True), 1)
             finally:
@@ -98,6 +98,7 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(env['LEMON_INGEST_DB'],
                          str(root.parent / 'LemonDashboard' / 'state' / 'ingestion.sqlite3'))
         self.assertNotIn('LEMON_INGEST_TOKEN', env)
+        self.assertNotIn('LEMON_EXPERIMENT_DB', env)
 
     def test_public_install_preflight_uses_readonly_uri_with_windows_path_characters(self):
         import subprocess

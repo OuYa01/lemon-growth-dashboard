@@ -2,6 +2,8 @@
 
 // ── Config ────────────────────────────────────────────────────────
 const API_BASE = '';
+const activeScope = document.querySelector('#experiment-scope option[selected]')?.value;
+const scopeQuery = activeScope ? '?' + new URLSearchParams({ scope: activeScope }) : '';
 
 // ── Global state ──────────────────────────────────────────────────
 let G         = {};
@@ -40,7 +42,7 @@ async function fetchAndRender() {
   setLoading(20, 'Connecting to server…');
   try {
     setLoading(40, 'Fetching measurements…');
-    const res = await fetch(`${API_BASE}/api/data`);
+    const res = await fetch(`${API_BASE}/api/data${scopeQuery}`);
     if (!res.ok) throw new Error(res.status === 503 ?
       'Synchronized measurements unavailable. Run sync_measurements.py, then refresh.' :
       `Server returned ${res.status}`);
@@ -62,7 +64,7 @@ async function fetchAndRender() {
     ZOOM = { scale: 1, offset: 0 };
     // Fetch anomalies in parallel
     try {
-      const ar = await fetch(`${API_BASE}/api/anomalies`);
+      const ar = await fetch(`${API_BASE}/api/anomalies${scopeQuery}`);
       const ad = await ar.json();
       ANOMALIES = ad.anomalies || [];
     } catch(_) { ANOMALIES = []; }

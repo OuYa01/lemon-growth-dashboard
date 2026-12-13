@@ -35,6 +35,19 @@
     </div>
   </header>
 
+  {% if experiments %}
+  <form class="controls-bar" method="get" action="/">
+    <label for="experiment-scope">Experiment</label>
+    <select name="scope" id="experiment-scope">
+      <option value="">{{ default_scope.device_id }} / {{ default_scope.experiment_id }} / {{ default_scope.dataset_provenance }}</option>
+      {% for key, scope in experiments.items() %}
+      <option value="{{ key }}" {% if key == selection %}selected{% endif %}>{{ scope.device_id }} / {{ scope.experiment_id }} / {{ scope.dataset_provenance }}</option>
+      {% endfor %}
+    </select>
+    <button class="refresh-btn" type="submit">View</button>
+  </form>
+  {% endif %}
+
   <!-- ── Banners ────────────────────────────────────────── -->
   <div id="error-banner"></div>
   <div id="mock-banner">

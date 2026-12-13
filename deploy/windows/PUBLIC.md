@@ -116,3 +116,7 @@ tailscale funnel --https=8443 off
 & $deploy Stop -Public
 tailscale serve status
 ~~~
+
+[Additional experiment scopes](EXPERIMENTS.md) use a separate private database.
+The public instance continues to read its pinned synthetic scope from the
+original database.

@@ -17,11 +17,12 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from flask import Flask, abort, jsonify, render_template
+from flask import Flask, abort, jsonify, render_template, request
 from flask_cors import CORS
 from werkzeug.wrappers import Response as WSGIResponse
 
 from ingestion import DEFAULT_DB, latest_snapshots, register_ingestion
+from scope_store import readers
 from sync_measurements import COLUMNS, SCOPE, configuration, csv_path
 
 # ── Base directory: always the folder where server.py lives ───────
@@ -54,6 +55,10 @@ REMOTE_SCOPE = configuration() if MODE in ("remote", "direct") else None
 DIRECT_DB = Path(os.environ.get("LEMON_INGEST_DB", DEFAULT_DB))
 if PUBLIC_READ_ONLY and (MODE != "direct" or REMOTE_SCOPE["dataset_provenance"] != "synthetic"):
     raise ValueError("Public mode requires a direct synthetic dataset")
+PRIVATE_DB = (Path(os.environ["LEMON_EXPERIMENT_DB"])
+              if MODE == "direct" and not PUBLIC_READ_ONLY and os.environ.get("LEMON_EXPERIMENT_DB") else None)
+if PRIVATE_DB is not None and PRIVATE_DB.resolve() == DIRECT_DB.resolve():
+    raise ValueError("Private experiments require a separate database")
 if MODE == "remote":
     CSV_PATH = csv_path(REMOTE_SCOPE)
 
@@ -69,11 +74,46 @@ else:
     register_ingestion(app)
 
 
+def permitted_experiments():
+    if PRIVATE_DB is None:
+        return {}
+    try:
+        # Only the loopback reverse proxy is trusted to assert a reader login.
+        login = request.headers.get("Tailscale-User-Login") if request.remote_addr in ("127.0.0.1", "::1") else None
+        return readers(PRIVATE_DB, login)
+    except (OSError, ValueError, sqlite3.Error):
+        abort(503, description="Private experiment selection unavailable.")
+
+
+def selected_dataset(options=None):
+    selections = request.args.getlist("scope")
+    if not selections:
+        return REMOTE_SCOPE, DIRECT_DB
+    if PRIVATE_DB is None or len(selections) != 1:
+        abort(404)
+    key = selections[0]
+    if not key:
+        return REMOTE_SCOPE, DIRECT_DB
+    if options is None:
+        options = permitted_experiments()
+    if key not in options:
+        abort(404)
+    return options[key], PRIVATE_DB
+
+
+@app.after_request
+def protect_private_responses(response):
+    if MODE == "direct" and not PUBLIC_READ_ONLY:
+        response.headers["Cache-Control"] = "private, no-store"
+        response.headers["Referrer-Policy"] = "no-referrer"
+    return response
+
+
 # ── Data loading ──────────────────────────────────────────────────
-def load_raw() -> tuple[pd.DataFrame, str]:
+def load_raw(scope, database) -> tuple[pd.DataFrame, str]:
     if MODE == "direct":
         try:
-            snapshots = latest_snapshots(DIRECT_DB, REMOTE_SCOPE, synthetic_only=PUBLIC_READ_ONLY)
+            snapshots = latest_snapshots(database, scope, synthetic_only=PUBLIC_READ_ONLY)
         except (OSError, ValueError, sqlite3.Error):
             abort(503, description="Direct measurements unavailable. Check the ingestion database.")
         rows = [
@@ -84,7 +124,7 @@ def load_raw() -> tuple[pd.DataFrame, str]:
         ]
         if any(row[2] > MAX_DIRECT_CHART_CM for row in rows):
             abort(503, description="A stored diameter exceeds the direct dashboard display range.")
-        return pd.DataFrame(rows, columns=COLUMNS), "Direct daily summaries: " + " / ".join(REMOTE_SCOPE.values())
+        return pd.DataFrame(rows, columns=COLUMNS), "Direct daily summaries: " + " / ".join(scope.values())
     if REMOTE_SCOPE is not None:
         try:
             df = pd.read_csv(CSV_PATH, parse_dates=["timestamp"], dtype={key: str for key in SCOPE},
@@ -201,12 +241,16 @@ def generate_mock(n_lemons=20, n_days=50, seed=42) -> pd.DataFrame:
 @app.route("/")
 def index():
     # Flask looks in templates/index.html automatically
-    return render_template("index.html")
+    options = permitted_experiments()
+    selected_dataset(options)
+    return render_template("index.html", experiments=options, selection=request.args.get("scope", ""),
+                           default_scope=REMOTE_SCOPE)
 
 
 @app.route("/api/data")
 def api_data():
-    raw, source = load_raw()
+    scope, database = selected_dataset()
+    raw, source = load_raw(scope, database)
     df          = process(raw)
     payload     = build_payload(df)
     payload["_meta"] = {
@@ -215,9 +259,9 @@ def api_data():
         "rows_raw":  len(raw),
         "rows_kept": len(df),
         "filtered":  len(raw) - len(df),
-        "scope": REMOTE_SCOPE,
-        "demo": source in ("mock", "demo CSV") or (REMOTE_SCOPE is not None and
-                REMOTE_SCOPE["dataset_provenance"] in ("synthetic", "demonstration")),
+        "scope": scope,
+        "demo": source in ("mock", "demo CSV") or (scope is not None and
+                scope["dataset_provenance"] in ("synthetic", "demonstration")),
     }
     return jsonify(payload)
 
@@ -226,10 +270,11 @@ def api_data():
 def api_download():
     """Return the raw (post-filter) data as a downloadable CSV."""
     from flask import Response
-    raw, source = load_raw()
+    scope, database = selected_dataset()
+    raw, source = load_raw(scope, database)
     df          = process(raw)
     columns = ["timestamp", "lemon_id", "diameter_cm", "confidence", "date"]
-    if REMOTE_SCOPE is not None:
+    if scope is not None:
         columns.extend([*SCOPE, "timezone", "batch_id", "revision"])
     csv_str = df[columns].to_csv(index=False)
     return Response(
@@ -253,7 +298,8 @@ def api_anomalies():
             raise ValueError
     except ValueError:
         return jsonify({"error": "threshold must be a finite positive diameter change in cm"}), 400
-    raw, _  = load_raw()
+    scope, database = selected_dataset()
+    raw, _  = load_raw(scope, database)
     df      = process(raw)
 
     # Daily median per lemon
@@ -288,7 +334,8 @@ def api_anomalies():
 
 @app.route("/api/status")
 def api_status():
-    raw, source = load_raw()
+    scope, database = selected_dataset()
+    raw, source = load_raw(scope, database)
     df          = process(raw)
     return jsonify({
         "ok":          True,

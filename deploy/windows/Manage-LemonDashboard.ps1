@@ -3,7 +3,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory, Position=0)]
-    [ValidateSet('Install','Status','Start','Stop','Restart','Uninstall','Backup','SetToken','Initialize')]
+    [ValidateSet('Install','Status','Start','Stop','Restart','Uninstall','Backup','SetToken','Initialize',
+                 'UpgradePrivate','CreateWriter','RotateWriter','RevokeWriter','SetReaders','BackupExperiments','RestoreExperiments')]
     [string]$Action,
     [switch]$Public,
     [string]$DeploymentRoot,
@@ -13,6 +14,7 @@ param(
     [string]$WriterCredentialSource,
     [string]$DeviceId,
     [string]$ExperimentId,
+    [string[]]$ReaderLogin,
     [ValidateSet('synthetic','operator_provided','demonstration','unknown')]
     [string]$Provenance = 'synthetic'
 )
@@ -27,6 +29,8 @@ $custom = $base -ne $programData
 $taskName = Get-LemonTaskName $base $serviceFolder
 $root = Join-Path $base $serviceFolder
 $privateState = Join-Path $base 'LemonDashboard\state'
+$experimentState = Join-Path $root 'experiment-state'
+$experimentDB = Join-Path $experimentState 'experiments.sqlite3'
 $networkService = [Security.Principal.SecurityIdentifier]::new('S-1-5-20')
 $runner = Join-Path $root 'app\run_dashboard.py'
 $database = Join-Path $root 'state\ingestion.sqlite3'
@@ -109,7 +113,8 @@ function Set-PublicDatabaseAccess([bool]$Enable) {
     Set-Acl -LiteralPath $privateState -AclObject $acl
 }
 
-if ($Public -and $Action -in @('Backup','SetToken')) {
+if ($Public -and $Action -in @('Backup','SetToken','UpgradePrivate','CreateWriter','RotateWriter',
+                               'RevokeWriter','SetReaders','BackupExperiments','RestoreExperiments')) {
     throw 'Run this action on the private instance without -Public.'
 }
 
@@ -155,6 +160,61 @@ function Import-WriterCredential([string]$Path) {
     } finally {
         [Array]::Clear($clear, 0, $clear.Length)
     }
+}
+
+function Copy-DashboardApp([string]$Path) {
+    New-Item -ItemType Directory -Path $Path | Out-Null
+    $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
+    foreach ($relative in @('server.py','ingestion.py','scope_store.py','daily_contract.py','sync_measurements.py',
+                           'requirements.txt','templates\index.html','static\dashboard.js','static\style.css')) {
+        $target = Join-Path $Path $relative
+        [IO.Directory]::CreateDirectory((Split-Path -Parent $target)) | Out-Null
+        Copy-Item -LiteralPath (Join-Path $repo $relative) -Destination $target
+    }
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'run_dashboard.py') -Destination (Join-Path $Path 'run_dashboard.py')
+}
+
+function Initialize-ExperimentState {
+    if (-not (Test-Path -LiteralPath $experimentState)) { New-ProtectedDirectory $experimentState Write }
+    $item = Get-Item -LiteralPath $experimentState
+    if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'The private experiment directory must be a real directory.'
+    }
+    $acl = Get-Acl -LiteralPath $experimentState
+    $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+    if (-not $acl.AreAccessRulesProtected -or
+        $acl.GetOwner([Security.Principal.SecurityIdentifier]) -notin @($admins,$system) -or
+        $rules.Count -ne 4 -or @($rules | Where-Object {
+            $_.IdentityReference -notin @($admins,$system,$serviceSid) -or $_.AccessControlType -ne 'Allow'
+        }).Count) {
+        throw 'Unexpected experiment storage ACL. Stop and review private storage permissions.'
+    }
+    if (Test-Path -LiteralPath $experimentDB) {
+        $db = Get-Item -LiteralPath $experimentDB
+        if ($db.PSIsContainer -or ($db.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'The experiment database must be a regular file.'
+        }
+        $dbAcl = Get-Acl -LiteralPath $experimentDB
+        if ($dbAcl.AreAccessRulesProtected -or @(
+            $dbAcl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) |
+                Where-Object { $_.IdentityReference -notin @($admins,$system,$serviceSid) }
+        ).Count) {
+            throw 'The experiment database must inherit only the private storage ACL.'
+        }
+    }
+}
+
+function Wait-PrivateDashboard($Scope) {
+    for ($attempt=0; $attempt -lt 20; $attempt++) {
+        try {
+            $view = Invoke-RestMethod 'http://127.0.0.1:8787/api/data' -TimeoutSec 2
+            if ($view._meta.scope.device_id -ceq $Scope.device_id -and
+                $view._meta.scope.experiment_id -ceq $Scope.experiment_id -and
+                $view._meta.scope.dataset_provenance -ceq $Scope.dataset_provenance) { return }
+        } catch { }
+        Start-Sleep -Seconds 1
+    }
+    throw 'The private dashboard did not serve its original default scope.'
 }
 
 function Stop-Dashboard {
@@ -245,17 +305,10 @@ if ($Action -eq 'Install') {
     if (-not $Public) {
         New-ProtectedDirectory (Join-Path $root 'state') Write
         New-ProtectedDirectory (Join-Path $root 'backups') Admin
+        Initialize-ExperimentState
     }
     $app = Join-Path $root 'app'
-    New-Item -ItemType Directory -Path $app | Out-Null
-    $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
-    foreach ($relative in @('server.py','ingestion.py','daily_contract.py','sync_measurements.py',
-                           'requirements.txt','templates\index.html','static\dashboard.js','static\style.css')) {
-        $target = Join-Path $app $relative
-        [IO.Directory]::CreateDirectory((Split-Path -Parent $target)) | Out-Null
-        Copy-Item -LiteralPath (Join-Path $repo $relative) -Destination $target
-    }
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'run_dashboard.py') -Destination $runner
+    Copy-DashboardApp $app
     & $python -I -B -m pip --isolated install --no-cache-dir --target (Join-Path $root 'packages') -r (Join-Path $app 'requirements.txt') 'waitress==3.0.2' tzdata
     if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed.' }
     # pip can move files from its temporary directory. Normalize inherited ACLs.
@@ -306,6 +359,69 @@ if ($Action -eq 'Install') {
 if ($custom) { Assert-ProtectedRoot -Path $base -BaseOnly }
 Assert-ProtectedRoot
 switch ($Action) {
+    'UpgradePrivate' {
+        $before = (Invoke-RestMethod 'http://127.0.0.1:8787/api/data' -TimeoutSec 5)._meta.scope
+        if (-not $before.device_id) { throw 'Expected a running private direct dashboard.' }
+        Initialize-ExperimentState
+        $app = Join-Path $root 'app'
+        $id = [guid]::NewGuid().ToString('N')
+        $staging = Join-Path $root "app-staged-$id"
+        $previous = Join-Path $root "app-before-$id"
+        Copy-DashboardApp $staging
+        $python = (Get-Content -LiteralPath (Join-Path $root 'python.path') -Raw).Trim()
+        & $python -I -B -c 'import pathlib,sys; [compile(p.read_bytes(),p.name,"exec") for p in pathlib.Path(sys.argv[1]).glob("*.py")]' $staging
+        if ($LASTEXITCODE -ne 0) { throw 'Staged Python files did not compile.' }
+        Stop-Dashboard
+        try {
+            [IO.Directory]::Move($app, $previous)
+            [IO.Directory]::Move($staging, $app)
+            Start-Dashboard
+            Wait-PrivateDashboard $before
+        } catch {
+            $failure = $_
+            if (Test-Path -LiteralPath $previous) {
+                Stop-Dashboard
+                if (Test-Path -LiteralPath $app) {
+                    [IO.Directory]::Move($app, (Join-Path $root "app-failed-$id"))
+                }
+                [IO.Directory]::Move($previous, $app)
+            }
+            Start-Dashboard
+            Wait-PrivateDashboard $before
+            throw "Upgrade failed. Original private application restored. $failure"
+        }
+        Write-Output "Private dashboard upgraded. Previous application: $previous"
+    }
+    { $_ -in @('CreateWriter','RotateWriter','RevokeWriter','SetReaders') } {
+        Initialize-ExperimentState
+        $verb = @{ CreateWriter='create'; RotateWriter='rotate'; RevokeWriter='revoke'; SetReaders='readers' }[$Action]
+        if (-not $DeviceId -or -not $ExperimentId -or -not $PSBoundParameters.ContainsKey('Provenance')) {
+            throw 'Explicit device, experiment and provenance are required.'
+        }
+        $python = (Get-Content -LiteralPath (Join-Path $root 'python.path') -Raw).Trim()
+        & $python -I -B $runner writer $verb $DeviceId $ExperimentId $Provenance @ReaderLogin
+        if ($LASTEXITCODE -ne 0) { throw 'Experiment writer operation failed.' }
+    }
+    'BackupExperiments' {
+        Initialize-ExperimentState
+        if (-not (Test-Path -LiteralPath $experimentDB)) { throw 'No private experiment database exists.' }
+        $python = (Get-Content -LiteralPath (Join-Path $root 'python.path') -Raw).Trim()
+        $backup = Join-Path $root ('backups\experiments-' + [guid]::NewGuid().ToString() + '.sqlite3')
+        & $python -I -B $runner backup $experimentDB $backup | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw 'Private experiment backup failed.' }
+        Write-Output $backup
+    }
+    'RestoreExperiments' {
+        Initialize-ExperimentState
+        if (-not $SourceDatabase -or
+            (Get-ScheduledTask -TaskName $taskName).State -ne 'Disabled' -or
+            (Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)) {
+            throw 'Restore requires a stopped private service, source backup and a fresh destination.'
+        }
+        $python = (Get-Content -LiteralPath (Join-Path $root 'python.path') -Raw).Trim()
+        & $python -I -B $runner restore-experiments $SourceDatabase $experimentDB
+        if ($LASTEXITCODE -ne 0) { throw 'Private experiment restore failed.' }
+    }
     'Status' {
         Get-ScheduledTask -TaskName $taskName | Select-Object TaskName, State,
             @{n='Identity';e={$_.Principal.UserId}}

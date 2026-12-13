@@ -31,7 +31,7 @@ Preserve an independently secured copy of the writer token and the clean source
 repository for disaster recovery.
 
 Pause Pi uploads and any other writers without altering their runtime files or
-receipts. Then turn off public Funnel. Keep private Serve on 443. Run these
+receipts. Freeze experiment writer and reader changes during the migration. Then turn off public Funnel. Keep private Serve on 443. Run these
 commands with uploads paused:
 
 ~~~powershell
@@ -132,6 +132,18 @@ if (Test-Path -LiteralPath $newPath) {
     $new = & $python -I -B $runner manifest $newPath
     if ($LASTEXITCODE -ne 0 -or $old -cne $new) { throw 'History differs. Preserve both databases and reconcile first.' }
 }
+$legacyBase = [Environment]::GetFolderPath('CommonApplicationData')
+$oldExperiments = Join-Path $legacyBase 'LemonDashboard\experiment-state\experiments.sqlite3'
+$newExperiments = Join-Path $root 'LemonDashboard\experiment-state\experiments.sqlite3'
+if (Test-Path -LiteralPath $newExperiments) {
+    if (-not (Test-Path -LiteralPath $oldExperiments)) { throw 'Private experiment histories differ' }
+    $oldGrantState = & $python -I -B $runner manifest $oldExperiments
+    if ($LASTEXITCODE -ne 0) { throw 'Old private experiment verification failed' }
+    $newGrantState = & $python -I -B $runner manifest $newExperiments
+    if ($LASTEXITCODE -ne 0 -or $oldGrantState -cne $newGrantState) {
+        throw 'Private experiment data or grants differ. Preserve both databases and reconcile.'
+    }
+}
 & $manage Start
 Invoke-RestMethod 'http://127.0.0.1:8787/api/status'
 & $manage Start -Public
@@ -154,7 +166,8 @@ same port remains enabled. Use the manager for operations on either deployment.
    enable unattended Tailscale operation and review grants before recreating
    any endpoints. Keep uploads paused and Funnel off.
 2. From an elevated PowerShell 7 window, rebuild the deployment using the
-   archived repository and a verified current database. These commands assume
+   archived repository and a verified current database. If recovering from an older backup, reconcile
+   private writer and reader grants before starting. These commands assume
    Windows has no old dashboard tasks. Use the latest independent backup if
    the preserved drive is unavailable, and restore the same clean source
    commit into the archive's repository directory first. Do not import the
@@ -191,6 +204,11 @@ if ($LASTEXITCODE -ne 0) { throw 'Archived SQLite verification failed' }
 $after = & $python -I -B $runner manifest "$root\LemonDashboard\state\ingestion.sqlite3"
 if ($LASTEXITCODE -ne 0 -or $before -cne $after) { throw 'Recovered database does not match the archive' }
 & $manage Backup -DeploymentRoot $root
+$sourceExperiments = "$archive\LemonDashboard\experiment-state\experiments.sqlite3"
+if (Test-Path -LiteralPath $sourceExperiments) {
+    & $manage RestoreExperiments -DeploymentRoot $root -SourceDatabase $sourceExperiments
+    & $manage BackupExperiments -DeploymentRoot $root
+}
 & $manage Start -DeploymentRoot $root
 & $manage Status -DeploymentRoot $root
 & $manage Start -Public -DeploymentRoot $root

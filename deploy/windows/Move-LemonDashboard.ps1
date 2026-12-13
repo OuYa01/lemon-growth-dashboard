@@ -20,6 +20,8 @@ $destination = Get-LemonDeploymentRoot $DeploymentRoot
 $repository = Join-Path $destination 'repository'
 $sourceDB = Join-Path $legacy 'LemonDashboard\state\ingestion.sqlite3'
 $destDB = Join-Path $destination 'LemonDashboard\state\ingestion.sqlite3'
+$sourceExperiments = Join-Path $legacy 'LemonDashboard\experiment-state\experiments.sqlite3'
+$destExperiments = Join-Path $destination 'LemonDashboard\experiment-state\experiments.sqlite3'
 $services = @(
     @{ Folder='LemonDashboard'; Port=8787; Public=$false },
     @{ Folder='LemonDashboardPublic'; Port=8788; Public=$true }
@@ -61,6 +63,19 @@ function Assert-SameManifest($Expected, [string]$Database) {
     $actual = Get-Manifest $Database
     if ($actual.sha256 -cne $Expected.sha256 -or $actual.batches -ne $Expected.batches) {
         throw "Batch history differs in $Database"
+    }
+}
+
+function Get-ExperimentManifest([string]$Database) {
+    if (Test-Path -LiteralPath $Database) { return Get-Manifest $Database }
+    return $null
+}
+
+function Assert-SameExperiments($Expected, [string]$Database) {
+    $actual = Get-ExperimentManifest $Database
+    if (($null -eq $actual) -ne ($null -eq $Expected) -or $actual.sha256 -cne $Expected.sha256 -or
+        $actual.batches -ne $Expected.batches) {
+        throw "Private experiment history or writer grants differ in $Database"
     }
 }
 
@@ -188,9 +203,15 @@ foreach ($service in $services) {
 if ($LASTEXITCODE -ne 0) { throw 'Original database must be readable, synthetic-only and in rollback mode.' }
 $manifest = Get-Manifest $sourceDB
 if ($existing -and (Test-Path -LiteralPath $destDB)) { Assert-SameManifest $manifest $destDB }
-$history = @(HistoryFiles 'LemonDashboard' 'backups' 'ingestion-*.sqlite3')
+$experimentManifest = Get-ExperimentManifest $sourceExperiments
+if ($existing -and (Test-Path -LiteralPath $destExperiments)) {
+    Assert-SameExperiments $experimentManifest $destExperiments
+}
+$history = @(HistoryFiles 'LemonDashboard' 'backups' 'ingestion-*.sqlite3') +
+    @(HistoryFiles 'LemonDashboard' 'backups' 'experiments-*.sqlite3')
 $logFiles = @($services | ForEach-Object { HistoryFiles $_.Folder 'logs' 'dashboard.log*' })
 $required = 2GB + 3 * (Get-Item -LiteralPath $sourceDB).Length
+if ($experimentManifest) { $required += 3 * (Get-Item -LiteralPath $sourceExperiments).Length }
 foreach ($item in @($history) + @($logFiles)) { $required += $item.Length }
 $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($destination))
 if ($drive.AvailableFreeSpace -lt $required) { throw 'Destination lacks space for packages, history and database copies.' }
@@ -201,16 +222,20 @@ if (-not $UploadsPaused) { throw 'Pause all Pi uploads and rerun with -UploadsPa
 Assert-PublicOffline
 if ($existing) {
     if (Test-Path -LiteralPath $destDB) { Assert-SameManifest (Get-Manifest $sourceDB) $destDB }
+    if (Test-Path -LiteralPath $destExperiments) {
+        Assert-SameExperiments (Get-ExperimentManifest $sourceExperiments) $destExperiments
+    }
     foreach ($task in $retryTasks) { Unregister-ScheduledTask -TaskName $task.TaskName -Confirm:$false }
     $archive = $destination + '-failed-' + [guid]::NewGuid().ToString('N')
     [IO.Directory]::Move($destination, $archive)
     Write-Output "Preserved the failed attempt at $archive."
 }
-$cutover = @{ writerAttempted = $false; manifest = $null; newManager = $manage }
+$cutover = @{ writerAttempted = $false; manifest = $null; experiments = $null; newManager = $manage }
 Invoke-LemonCutover -StopOld {
     & $manage Stop -Public
     & $manage Stop
     $cutover.manifest = Get-Manifest $sourceDB
+    $cutover.experiments = Get-ExperimentManifest $sourceExperiments
     & $PythonExe -I -B $runner check-public $sourceDB
     if ($LASTEXITCODE -ne 0) { throw 'Stopped source database failed public safety checks.' }
 } -PrepareNew {
@@ -232,6 +257,10 @@ Invoke-LemonCutover -StopOld {
             Copy-Item -LiteralPath $log.FullName -Destination (Join-Path $destination "$($service.Folder)\logs\prior-$($log.Name)")
         }
     }
+    if ($cutover.experiments) {
+        & $cutover.newManager RestoreExperiments -DeploymentRoot $destination -SourceDatabase $sourceExperiments
+    }
+    Assert-SameExperiments $cutover.experiments $destExperiments
     Assert-SameManifest $cutover.manifest $destDB
     $oldToken = Join-Path $legacy 'LemonDashboard\writer.dpapi'
     $newToken = Join-Path $destination 'LemonDashboard\writer.dpapi'
@@ -243,7 +272,11 @@ Invoke-LemonCutover -StopOld {
     & $PythonExe -I -B $runner backup $destDB $baseline
     if ($LASTEXITCODE -ne 0) { throw 'Could not create verified destination backup.' }
     Assert-SameManifest $cutover.manifest $baseline
-    foreach ($oldBackup in (HistoryFiles 'LemonDashboard' 'backups' 'ingestion-*.sqlite3')) {
+    if ($cutover.experiments) {
+        $experimentBackup = & $cutover.newManager BackupExperiments -DeploymentRoot $destination
+        Assert-SameExperiments $cutover.experiments $experimentBackup
+    }
+    foreach ($oldBackup in $history) {
         & $PythonExe -I -B $runner backup $oldBackup.FullName (Join-Path $backupDir $oldBackup.Name)
         if ($LASTEXITCODE -ne 0) { throw "Unable to copy historical backup $($oldBackup.Name)." }
     }
@@ -259,6 +292,7 @@ Invoke-LemonCutover -StopOld {
     $denied = Invoke-WebRequest 'http://127.0.0.1:8788/api/ingest' -Method Post -SkipHttpErrorCheck -TimeoutSec 3
     if ([int]$denied.StatusCode -ne 404) { throw 'Public ingestion check did not return 404.' }
     Assert-SameManifest $cutover.manifest $destDB
+    Assert-SameExperiments $cutover.experiments $destExperiments
     foreach ($service in $services) {
         Assert-DisabledTask (Get-ScheduledTask -TaskName $service.Folder) (Join-Path $legacy "$($service.Folder)\app")
     }
@@ -277,6 +311,8 @@ Invoke-LemonCutover -StopOld {
         # Never bring a stale writer back online if new batches were accepted.
         Assert-SameManifest $cutover.manifest $destDB
         Assert-SameManifest $cutover.manifest $sourceDB
+        Assert-SameExperiments $cutover.experiments $destExperiments
+        Assert-SameExperiments $cutover.experiments $sourceExperiments
     }
     foreach ($service in $services) {
         & $manage Start -Public:$service.Public
