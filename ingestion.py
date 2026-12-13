@@ -72,9 +72,12 @@ def latest_snapshots(db_path, scope, *, synthetic_only=False):
         db.execute("BEGIN")
         if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'daily_batches'").fetchone() is None:
             return []
-        if synthetic_only and (scope["dataset_provenance"] != "synthetic" or db.execute(
-                "SELECT 1 FROM daily_batches WHERE dataset_provenance <> 'synthetic' LIMIT 1").fetchone()):
-            raise ValueError("The public database must contain only synthetic data")
+        if synthetic_only:
+            if db.execute("PRAGMA journal_mode").fetchone()[0] == "wal":
+                raise ValueError("Public reads require a rollback-journal database")
+            if scope["dataset_provenance"] != "synthetic" or db.execute(
+                    "SELECT 1 FROM daily_batches WHERE dataset_provenance <> 'synthetic' LIMIT 1").fetchone():
+                raise ValueError("The public database must contain only synthetic data")
         rows = db.execute("""
             SELECT b.date, b.revision, b.batch_id, b.snapshot_json
             FROM daily_batches AS b

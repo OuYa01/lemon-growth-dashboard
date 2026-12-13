@@ -78,6 +78,42 @@ class DeploymentTests(unittest.TestCase):
                          str(self.root.parent / 'LemonDashboard' / 'state' / 'ingestion.sqlite3'))
         self.assertNotIn('LEMON_INGEST_TOKEN', env)
 
+    def test_public_install_preflight_uses_readonly_uri_with_windows_path_characters(self):
+        import subprocess
+        import sys
+        database = self.root / 'laboratory #1 100%.sqlite3'
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute('CREATE TABLE daily_batches (dataset_provenance TEXT)')
+            db.execute("INSERT INTO daily_batches VALUES ('synthetic')")
+        before = database.read_bytes()
+        connect = sqlite3.connect
+
+        def require_uri(filename, **options):
+            # Reproduce the reported failure even if this SQLite build parses URI names by default.
+            if not options.get('uri'):
+                raise sqlite3.OperationalError('unable to open database file')
+            self.assertEqual(filename, database.resolve().as_uri() + '?mode=ro')
+            connection = connect(filename, **options)
+            with self.assertRaisesRegex(sqlite3.OperationalError, 'readonly'):
+                connection.execute('DELETE FROM daily_batches')
+            return connection
+
+        with patch.object(run_dashboard.sqlite3, 'connect', side_effect=require_uri):
+            run_dashboard.check_public_database(database)
+        argv = [sys.executable, '-I', '-B', str(Path(run_dashboard.__file__)), 'check-public', str(database)]
+        subprocess.run(argv, check=True, capture_output=True, timeout=10)
+        self.assertEqual(database.read_bytes(), before)
+        self.assertEqual(list(self.root.iterdir()), [database])
+
+    def test_public_preflight_refuses_wal_without_switching_journal_mode(self):
+        with closing(sqlite3.connect(self.source)) as db, db:
+            self.assertEqual(db.execute('PRAGMA journal_mode=WAL').fetchone()[0], 'wal')
+            db.execute('CREATE TABLE daily_batches (dataset_provenance TEXT)')
+        with self.assertRaisesRegex(ValueError, 'rollback-journal'):
+            run_dashboard.check_public_database(self.source)
+        with closing(sqlite3.connect(self.source)) as db:
+            self.assertEqual(db.execute('PRAGMA journal_mode').fetchone()[0], 'wal')
+
     def test_service_uses_loopback_and_clears_secret_before_serving(self):
         import os
         import sys

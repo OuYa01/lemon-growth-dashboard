@@ -1,8 +1,11 @@
 """Public routing is exercised with synthetic data, an isolated SQLite DB and no network."""
+from contextlib import closing
 from copy import deepcopy
+import json
 import importlib.util
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -74,3 +77,25 @@ class PublicDashboardTests(unittest.TestCase):
         commit_snapshot(self.db, snapshot(dataset_provenance='operator_provided'))
         self.assertEqual(client.get('/api/data').status_code, 503)
         self.assertEqual(client.get('/api/anomalies').status_code, 503)
+
+    def test_public_sees_only_committed_rows_during_rollback_journal_write(self):
+        client = self.app().test_client()
+        revised = deepcopy(self.batch)
+        revised['measurements'][0].update(diameter_cm=7.2, median_cm=7.2)
+        with closing(sqlite3.connect(self.db)) as writer:
+            self.assertEqual(writer.execute('PRAGMA journal_mode').fetchone()[0], 'delete')
+            writer.execute('BEGIN IMMEDIATE')
+            writer.execute('UPDATE daily_batches SET snapshot_json = ? WHERE batch_id = ?',
+                           (json.dumps(revised), revised['batch_id']))
+            self.assertTrue(Path(str(self.db) + '-journal').is_file())
+            self.assertEqual(client.get('/api/data').json['latest_dist'], [6.2])
+            writer.commit()
+        self.assertEqual(client.get('/api/data').json['latest_dist'], [7.2])
+
+    def test_public_fails_closed_if_journal_mode_changes_to_wal(self):
+        public = self.app().test_client()
+        private = self.app(public=False).test_client()
+        with closing(sqlite3.connect(self.db)) as writer:
+            self.assertEqual(writer.execute('PRAGMA journal_mode=WAL').fetchone()[0], 'wal')
+        self.assertEqual(public.get('/api/data').status_code, 503)
+        self.assertEqual(private.get('/api/data').status_code, 200)

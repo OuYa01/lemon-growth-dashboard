@@ -46,6 +46,32 @@ remain synthetic-only while public service is enabled. The app returns 503
 for chart data if any non-synthetic batch appears. Use a separate data store
 before placing research data on a workstation with an active public demo.
 
+### Database locking and permissions
+
+The public task uses read-only SQLite URI connections and rollback journaling
+(the kit default is DELETE). During an ordinary private write, the reader
+can see the previous committed revision and then the new revision once the
+write commits. If a lock persists beyond SQLite's timeout or private crash
+recovery is pending, the public API returns 503 and can be refreshed after
+the private writer recovers. Routine reads never recover or remove journals.
+NetworkService can traverse the state directory and read its immediate
+files, including rollback journals. It cannot create or change them and
+receives no permissions on the writer credential.
+
+The installer rejects WAL rather than requiring the public identity to create
+or update WAL sidecars. If the preflight reports WAL, take a verified SQLite
+backup, stop both instances, and have an administrator restore rollback mode
+before restarting the private instance and retrying public installation.
+From the checkout in elevated PowerShell, using the approved machine Python:
+
+~~~powershell
+$db = Join-Path $env:ProgramData 'LemonDashboard\state\ingestion.sqlite3'
+& $python -I -B -c 'import sqlite3,sys; from contextlib import closing; from pathlib import Path; uri=Path(sys.argv[1]).resolve(strict=True).as_uri()+"?mode=rw"; db=sqlite3.connect(uri,uri=True,timeout=5); result=db.execute("PRAGMA journal_mode=DELETE").fetchone()[0]; db.close(); print(result); raise SystemExit(0 if result=="delete" else 1)' $db
+~~~
+
+Use this recovery command only for the confirmed WAL case. Leave the
+connection settings unchanged if the database is already in rollback mode.
+
 For local operations:
 
 ~~~powershell

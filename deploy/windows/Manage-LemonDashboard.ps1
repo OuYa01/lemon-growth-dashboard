@@ -80,17 +80,23 @@ function Set-PublicDatabaseAccess([bool]$Enable) {
     if (-not $acl.AreAccessRulesProtected -or $acl.GetOwner([Security.Principal.SecurityIdentifier]) -notin @($admins,$system)) {
         throw 'The private database directory must have its original protected ACL.'
     }
-    $rule = [Security.AccessControl.FileSystemAccessRule]::new(
+    $oldRule = [Security.AccessControl.FileSystemAccessRule]::new(
         $networkService, 'ReadAndExecute', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+    $traverse = [Security.AccessControl.FileSystemAccessRule]::new(
+        $networkService, 'Traverse,ReadAttributes', 'None', 'None', 'Allow')
+    $readFiles = [Security.AccessControl.FileSystemAccessRule]::new(
+        $networkService, 'Read', 'ObjectInherit', 'InheritOnly,NoPropagateInherit', 'Allow')
+    foreach ($rule in @($oldRule, $traverse, $readFiles)) {
+        $acl.RemoveAccessRuleSpecific($rule)
+    }
     if ($Enable) {
         $db = Get-Item -LiteralPath (Join-Path $privateState 'ingestion.sqlite3')
         if ($db.PSIsContainer -or ($db.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
             (Get-Acl -LiteralPath $db.FullName).AreAccessRulesProtected) {
             throw 'The private database must be a regular file inheriting the state-directory ACL.'
         }
-        $acl.SetAccessRule($rule)
-    } else {
-        $acl.RemoveAccessRuleSpecific($rule)
+        $acl.AddAccessRule($traverse)
+        $acl.AddAccessRule($readFiles)
     }
     Set-Acl -LiteralPath $privateState -AclObject $acl
 }

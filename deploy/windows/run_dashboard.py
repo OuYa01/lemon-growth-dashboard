@@ -64,7 +64,11 @@ def backup_database(source, destination):
 
 
 def check_public_database(database):
-    with closing(sqlite3.connect(Path(database).resolve(strict=True).as_uri() + '?mode=ro')) as db:
+    uri = Path(database).resolve(strict=True).as_uri() + '?mode=ro'
+    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
+        # The public account cannot create WAL or shared-memory sidecars.
+        if db.execute('PRAGMA journal_mode').fetchone()[0] == 'wal':
+            raise ValueError('Public deployment requires a rollback-journal database; see PUBLIC.md')
         if db.execute("SELECT 1 FROM daily_batches WHERE dataset_provenance <> 'synthetic' LIMIT 1").fetchone():
             raise ValueError('Public deployment requires a synthetic-only database')
 
