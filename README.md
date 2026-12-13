@@ -9,7 +9,7 @@ A precision agriculture dashboard for monitoring lemon growth at **Station El Gu
 - **Real-time growth tracking** — fleet-wide median diameter with IQR bands over time
 - **Individual lemon curves** — per-lemon sigmoid growth visualization
 - **Multi-lemon comparison** — overlay up to 6 lemons on a single chart
-- **Anomaly detection** — automatic flagging of diameter spikes and drops (≥ 1.5 cm/day)
+- **Anomaly detection** — automatic flagging of diameter spikes and drops (≥ 1.5 cm between available measurements)
 - **Diameter distribution** — histogram of all measurements on the latest day
 - **Detection quality** — daily lemon count with confidence filtering (< 0.70 excluded)
 - **Time filtering** — date pickers, quick presets (7d / 14d / 30d), and a minimap scrubber
@@ -112,7 +112,7 @@ LEMON_CSV=path/to/my_data.csv python server.py
 LEMON_SQLITE=data/lemon_measurements.db python server.py
 ```
 
-The anomaly detection threshold (default 1.5 cm/day) can be adjusted via the API:
+The anomaly detection threshold (default 1.5 cm between available measurements) can be adjusted via the API:
 
 ```
 /api/anomalies?threshold=2.0
@@ -165,3 +165,9 @@ continues to use the bundled demonstration CSV or the existing local sources.
 A synthetic remote run has its own provenance and CSV. If a sync process is
 interrupted, verify it has exited before deleting its matching `runtime/*.lock`
 file and retrying. Keep the runtime CSV and credentials out of commits.
+
+## Direct ingestion
+
+Select direct mode to chart ingested SQLite measurements for one dataset.
+See [Direct ingestion API and dashboard setup](INGESTION.md) for the write endpoint,
+scope configuration and local test commands.

@@ -9,15 +9,18 @@ Serves:
   /api/status            → health check
 """
 
+import math
 import os
 import sqlite3
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 from flask import Flask, abort, jsonify, render_template
 from flask_cors import CORS
 
+from ingestion import DEFAULT_DB, latest_snapshots, register_ingestion
 from sync_measurements import COLUMNS, SCOPE, configuration, csv_path
 
 # ── Base directory: always the folder where server.py lives ───────
@@ -30,11 +33,14 @@ CSV_PATH     = os.environ.get("LEMON_CSV",    os.path.join(BASE_DIR, "data", "le
 SQLITE_PATH  = os.environ.get("LEMON_SQLITE", os.path.join(BASE_DIR, "data", "lemon_measurements.db"))
 SQLITE_TABLE = "lemon_measurements"
 CONF_THRESHOLD = 0.70
+# Far above the monitor capture range (up to 11 cm). Bounds the chart tick loops.
+MAX_DIRECT_CHART_CM = 1000.0
 MODE = os.environ.get("LEMON_MODE", "demo")
-if MODE not in ("demo", "remote"):
-    raise ValueError("LEMON_MODE must be demo or remote")
-REMOTE_SCOPE = configuration() if MODE == "remote" else None
-if REMOTE_SCOPE is not None:
+if MODE not in ("demo", "remote", "direct"):
+    raise ValueError("LEMON_MODE must be demo, remote or direct")
+REMOTE_SCOPE = configuration() if MODE in ("remote", "direct") else None
+DIRECT_DB = Path(os.environ.get("LEMON_INGEST_DB", DEFAULT_DB))
+if MODE == "remote":
     CSV_PATH = csv_path(REMOTE_SCOPE)
 
 # Flask paths also anchored to BASE_DIR so templates/static always found
@@ -42,11 +48,26 @@ app = Flask(__name__,
             template_folder=os.path.join(BASE_DIR, "templates"),
             static_folder=os.path.join(BASE_DIR, "static"))
 if REMOTE_SCOPE is None:
-    CORS(app)
+    CORS(app, resources={r"^/(?!api/ingest$).*": {"origins": "*"}})
+register_ingestion(app)
 
 
 # ── Data loading ──────────────────────────────────────────────────
 def load_raw() -> tuple[pd.DataFrame, str]:
+    if MODE == "direct":
+        try:
+            snapshots = latest_snapshots(DIRECT_DB, REMOTE_SCOPE)
+        except (OSError, ValueError, sqlite3.Error):
+            abort(503, description="Direct measurements unavailable. Check the ingestion database.")
+        rows = [
+            (batch["date"], entry["fruit_id"], entry["diameter_cm"], entry["model_confidence"],
+             *(batch[key] for key in SCOPE), batch["timezone"], batch["batch_id"], batch["revision"])
+            for batch in snapshots
+            for entry in batch["measurements"]
+        ]
+        if any(row[2] > MAX_DIRECT_CHART_CM for row in rows):
+            abort(503, description="A stored diameter exceeds the direct dashboard display range.")
+        return pd.DataFrame(rows, columns=COLUMNS), "Direct daily summaries: " + " / ".join(REMOTE_SCOPE.values())
     if REMOTE_SCOPE is not None:
         try:
             df = pd.read_csv(CSV_PATH, parse_dates=["timestamp"], dtype={key: str for key in SCOPE},
@@ -70,9 +91,13 @@ def load_raw() -> tuple[pd.DataFrame, str]:
 
 def process(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
-    df["timestamp"] = pd.to_datetime(df["timestamp"])
+    if MODE == "direct":
+        # The v3 contract validates ISO dates, including dates outside pandas' nanosecond range.
+        df["date"] = df["timestamp"]
+    else:
+        df["timestamp"] = pd.to_datetime(df["timestamp"])
+        df["date"] = df["timestamp"].dt.strftime("%Y-%m-%d")
     df = df[df["confidence"] >= CONF_THRESHOLD]
-    df["date"] = df["timestamp"].dt.normalize().dt.strftime("%Y-%m-%d")
     return df
 
 
@@ -169,7 +194,7 @@ def api_data():
     payload     = build_payload(df)
     payload["_meta"] = {
         "source":    source,
-        "generated": datetime.utcnow().isoformat() + "Z",
+        "generated": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "rows_raw":  len(raw),
         "rows_kept": len(df),
         "filtered":  len(raw) - len(df),
@@ -186,13 +211,10 @@ def api_download():
     from flask import Response
     raw, source = load_raw()
     df          = process(raw)
-    # Add a human-readable date column
-    df_out = df.copy()
-    df_out["date"] = df_out["timestamp"].dt.strftime("%Y-%m-%d")
     columns = ["timestamp", "lemon_id", "diameter_cm", "confidence", "date"]
     if REMOTE_SCOPE is not None:
         columns.extend([*SCOPE, "timezone", "batch_id", "revision"])
-    csv_str = df_out[columns].to_csv(index=False)
+    csv_str = df[columns].to_csv(index=False)
     return Response(
         csv_str,
         mimetype="text/csv",
@@ -208,7 +230,12 @@ def api_anomalies():
     Returns list of {lemon_id, date, diameter, prev_diameter, delta, type}.
     """
     from flask import request as freq
-    threshold = float(freq.args.get("threshold", 1.5))
+    try:
+        threshold = float(freq.args.get("threshold", 1.5))
+        if not math.isfinite(threshold) or threshold <= 0:
+            raise ValueError
+    except ValueError:
+        return jsonify({"error": "threshold must be a finite positive diameter change in cm"}), 400
     raw, _  = load_raw()
     df      = process(raw)
 
@@ -251,7 +278,7 @@ def api_status():
         "source":      source,
         "latest_date": df["date"].max() if not df.empty else None,
         "total_rows":  len(df),
-        "server_time": datetime.utcnow().isoformat() + "Z",
+        "server_time": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
     })
 
 
@@ -267,8 +294,10 @@ if __name__ == "__main__":
     print(f"  Data API    : http://localhost:5000/api/data")
     print(f"  Status      : http://localhost:5000/api/status")
     print("  ─────────────────────────────────────\n")
-    if not os.path.exists(CSV_PATH):
+    if MODE == "direct":
+        print(f"  Direct SQLite: {DIRECT_DB}")
+    elif not os.path.exists(CSV_PATH):
         print("  CSV unavailable. Run sync_measurements.py." if REMOTE_SCOPE is not None
               else "  CSV unavailable. Demo fallback can be used.")
         print(f"     Expected file at: {CSV_PATH}\n")
-    app.run(host="127.0.0.1", debug=REMOTE_SCOPE is None, port=5000)
+    app.run(host="127.0.0.1", debug=False, port=5000)

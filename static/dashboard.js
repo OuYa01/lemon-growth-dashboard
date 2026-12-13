@@ -153,9 +153,9 @@ function redrawAll() {
   if (!s) return;
 
   setKpi('kpi-count', s.lemons_today, '',
-    `${s.lemons_delta >= 0 ? '+' : ''}${s.lemons_delta} vs prev day`, s.lemons_delta < 0);
+    `${s.lemons_delta >= 0 ? '+' : ''}${s.lemons_delta} vs previous measured day`, s.lemons_delta < 0);
   setKpi('kpi-diam', s.median_diameter.toFixed(2), 'cm',
-    `${s.diameter_delta >= 0 ? '+' : ''}${s.diameter_delta.toFixed(2)} cm vs prev day`, s.diameter_delta < 0);
+    `${s.diameter_delta >= 0 ? '+' : ''}${s.diameter_delta.toFixed(2)} cm vs previous measured day`, s.diameter_delta < 0);
   setKpi('kpi-days', s.days_monitored, '', s.date_range, false);
   setKpi('kpi-conf', (s.avg_confidence * 100).toFixed(1), '%',
     `${s.measurements.toLocaleString()} ${G._meta.scope ? 'fruit-day summaries' : 'total measurements'}`, false);
@@ -647,7 +647,7 @@ function drawChart1(fleet) {
     g.appendChild(svgEl('line', { x1:x,y1:h,x2:x,y2:h+5, stroke:C.muted2,'stroke-width':'1' }));
     const lbl = svgEl('text', { x,y:h+17,'text-anchor':'middle',
       fill:C.muted,'font-family':'DM Mono, monospace','font-size':'8' });
-    lbl.textContent = new Date(d.date).toLocaleDateString('en-GB',{day:'numeric',month:'short'});
+    lbl.textContent = new Date(d.date).toLocaleDateString('en-GB',{timeZone:'UTC',day:'numeric',month:'short'});
     g.appendChild(lbl);
   });
 
@@ -742,7 +742,7 @@ function drawChart2(lid) {
     if(x<0||x>w) return;
     g.appendChild(svgEl('line',{x1:x,y1:h,x2:x,y2:h+5,stroke:C.muted2,'stroke-width':'1'}));
     const lbl=svgEl('text',{x,y:h+17,'text-anchor':'middle',fill:C.muted,'font-family':'DM Mono, monospace','font-size':'8'});
-    lbl.textContent=new Date(p.date).toLocaleDateString('en-GB',{day:'numeric',month:'short'});
+    lbl.textContent=new Date(p.date).toLocaleDateString('en-GB',{timeZone:'UTC',day:'numeric',month:'short'});
     g.appendChild(lbl);
   });
 
@@ -763,7 +763,7 @@ function drawChart3(diams, latestDate) {
   sv.setAttribute('viewBox', `0 0 ${W} ${H}`);
 
   document.getElementById('dist-label').textContent =
-    `${new Date(latestDate).toLocaleDateString('en-GB',{day:'numeric',month:'long',year:'numeric'})} · ${diams.length} lemons`;
+    `${new Date(latestDate).toLocaleDateString('en-GB',{timeZone:'UTC',day:'numeric',month:'long',year:'numeric'})} · ${diams.length} lemons`;
 
   if (!diams.length) return;
   const nBins = Math.min(18, Math.max(4, diams.length));
@@ -857,7 +857,7 @@ function drawChart4(fleet) {
 
     if(vi%every===0&&cx>=0&&cx<=w){
       const lbl=svgEl('text',{x:cx,y:h+17,'text-anchor':'middle',fill:C.muted,'font-family':'DM Mono, monospace','font-size':'8'});
-      lbl.textContent=new Date(d.date).toLocaleDateString('en-GB',{day:'numeric',month:'short'});
+      lbl.textContent=new Date(d.date).toLocaleDateString('en-GB',{timeZone:'UTC',day:'numeric',month:'short'});
       g.appendChild(lbl);
     }
   });
@@ -1068,7 +1068,7 @@ function drawComparisonChart() {
     g.appendChild(svgEl('line',{x1:x,y1:h,x2:x,y2:h+5,stroke:C.muted2,'stroke-width':'1'}));
     const lbl = svgEl('text',{x,y:h+17,'text-anchor':'middle',
       fill:C.muted,'font-family':'DM Mono, monospace','font-size':'8'});
-    lbl.textContent = new Date(d).toLocaleDateString('en-GB',{day:'numeric',month:'short'});
+    lbl.textContent = new Date(d).toLocaleDateString('en-GB',{timeZone:'UTC',day:'numeric',month:'short'});
     g.appendChild(lbl);
   });
 
