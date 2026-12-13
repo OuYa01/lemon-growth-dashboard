@@ -63,30 +63,44 @@ def backup_database(source, destination):
             raise
 
 
-def serve():
+def check_public_database(database):
+    with closing(sqlite3.connect(Path(database).resolve(strict=True).as_uri() + '?mode=ro')) as db:
+        if db.execute("SELECT 1 FROM daily_batches WHERE dataset_provenance <> 'synthetic' LIMIT 1").fetchone():
+            raise ValueError('Public deployment requires a synthetic-only database')
+
+
+def serve(*, public=False):
     handler = RotatingFileHandler(ROOT / 'logs' / 'dashboard.log', maxBytes=5_000_000,
                                   backupCount=3, encoding='utf-8')
     logging.basicConfig(level=logging.INFO, handlers=[handler],
                         format='%(asctime)s %(levelname)s %(name)s %(message)s')
+    port = 8788 if public else 8787
     try:
         scope = json.loads((ROOT / 'config.json').read_text(encoding='utf-8-sig'))
         for key in list(os.environ):
             if key.startswith('LEMON_'):
                 del os.environ[key]
-        os.environ.update(
-            LEMON_MODE='direct', LEMON_INGEST_DB=str(ROOT / 'state' / 'ingestion.sqlite3'),
-            LEMON_INGEST_TOKEN=read_token(ROOT / 'writer.dpapi'),
-            LEMON_DEVICE_ID=scope['device_id'], LEMON_INGEST_DEVICE_ID=scope['device_id'],
-            LEMON_EXPERIMENT_ID=scope['experiment_id'], LEMON_INGEST_EXPERIMENT_ID=scope['experiment_id'],
-            LEMON_DATA_PROVENANCE=scope['provenance'], LEMON_INGEST_DATASET_PROVENANCE=scope['provenance'])
+        database = (ROOT.parent / 'LemonDashboard' if public else ROOT) / 'state' / 'ingestion.sqlite3'
+        if public and scope['provenance'] != 'synthetic':
+            raise ValueError('Public deployment requires synthetic provenance')
+        os.environ.update(LEMON_MODE='direct', LEMON_INGEST_DB=str(database),
+                          LEMON_DEVICE_ID=scope['device_id'], LEMON_EXPERIMENT_ID=scope['experiment_id'],
+                          LEMON_DATA_PROVENANCE=scope['provenance'])
+        if public:
+            os.environ['LEMON_PUBLIC_READ_ONLY'] = '1'
+        else:
+            os.environ.update(LEMON_INGEST_TOKEN=read_token(ROOT / 'writer.dpapi'),
+                              LEMON_INGEST_DEVICE_ID=scope['device_id'],
+                              LEMON_INGEST_EXPERIMENT_ID=scope['experiment_id'],
+                              LEMON_INGEST_DATASET_PROVENANCE=scope['provenance'])
         sys.path[:0] = [str(ROOT / 'app'), str(ROOT / 'packages')]
         try:
             from server import app
         finally:
             os.environ.pop('LEMON_INGEST_TOKEN', None)
         from waitress import serve as waitress_serve
-        logging.info('Starting dashboard on 127.0.0.1:8787')
-        waitress_serve(app, listen='127.0.0.1:8787', max_request_body_size=1_000_000,
+        logging.info('Starting dashboard on 127.0.0.1:%d', port)
+        waitress_serve(app, listen=f'127.0.0.1:{port}', max_request_body_size=1024 if public else 1_000_000,
                        expose_tracebacks=False)
         logging.error('Waitress returned unexpectedly')
     except Exception as exc:
@@ -98,7 +112,11 @@ if __name__ == '__main__':
     if len(sys.argv) == 4 and sys.argv[1] == 'backup':
         count = backup_database(sys.argv[2], sys.argv[3])
         print(f'SQLite backup verified: {count} batches.')
+    elif len(sys.argv) == 3 and sys.argv[1] == 'check-public':
+        check_public_database(sys.argv[2])
+    elif sys.argv[1:] == ['public']:
+        raise SystemExit(serve(public=True))
     elif len(sys.argv) == 1:
         raise SystemExit(serve())
     else:
-        raise SystemExit('Usage: run_dashboard.py [backup SOURCE DESTINATION]')
+        raise SystemExit('Usage: run_dashboard.py [public | check-public DATABASE | backup SOURCE DESTINATION]')

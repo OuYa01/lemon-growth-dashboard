@@ -1,0 +1,76 @@
+"""Public routing is exercised with synthetic data, an isolated SQLite DB and no network."""
+from copy import deepcopy
+import importlib.util
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from ingestion import commit_snapshot
+from test_ingestion import SCOPE, TOKEN, snapshot
+
+
+class PublicDashboardTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.db = Path(temp.name) / 'shared-test.sqlite3'
+        self.batch = snapshot()
+        commit_snapshot(self.db, self.batch)
+        commit_snapshot(self.db, snapshot(experiment_id='other-run'))
+
+    def app(self, *, public=True, provenance='synthetic'):
+        # Supply the same writer configuration deliberately; public must ignore it.
+        env = dict(LEMON_MODE='direct', LEMON_PUBLIC_READ_ONLY=str(int(public)),
+                   LEMON_INGEST_DB=str(self.db), LEMON_INGEST_TOKEN=TOKEN,
+                   LEMON_DEVICE_ID=SCOPE['device_id'], LEMON_INGEST_DEVICE_ID=SCOPE['device_id'],
+                   LEMON_EXPERIMENT_ID=SCOPE['experiment_id'], LEMON_INGEST_EXPERIMENT_ID=SCOPE['experiment_id'],
+                   LEMON_DATA_PROVENANCE=provenance, LEMON_INGEST_DATASET_PROVENANCE='synthetic')
+        spec = importlib.util.spec_from_file_location('public_test_server', Path(__file__).with_name('server.py'))
+        server = importlib.util.module_from_spec(spec)
+        with patch.dict(os.environ, env, clear=True):
+            spec.loader.exec_module(server)
+        return server.app
+
+    def test_public_serves_only_the_allowlisted_routes(self):
+        app = self.app()
+        app.add_url_rule('/future', view_func=lambda: 'must never be served publicly')
+        self.assertNotIn('/api/ingest', {rule.rule for rule in app.url_map.iter_rules()})
+        before = self.db.read_bytes()
+        with app.test_client() as client:
+            for route in ('/', '/api/data', '/api/anomalies', '/static/dashboard.js', '/static/style.css'):
+                self.assertEqual(client.get(route).status_code, 200, route)
+                self.assertEqual(client.head(route).status_code, 200, route)
+                for method in ('POST', 'OPTIONS', 'PUT', 'DELETE'):
+                    self.assertEqual(client.open(route, method=method).status_code, 404, route)
+            for route in ('/api/ingest', '/api/status', '/api/download', '/static/private.txt', '/future'):
+                for method in ('GET', 'HEAD', 'POST'):
+                    self.assertEqual(client.open(route, method=method).status_code, 404, route)
+            payload = client.get('/api/data').json
+            self.assertEqual(payload['latest_dist'], [6.2])
+            self.assertEqual(payload['_meta']['rows_raw'], 1)
+            self.assertEqual(payload['_meta']['scope'], SCOPE)
+        self.assertEqual(self.db.read_bytes(), before)
+        self.assertEqual(list(self.db.parent.iterdir()), [self.db])
+
+    def test_public_refresh_reflects_private_ingestion_but_cannot_write(self):
+        private = self.app(public=False).test_client()
+        public = self.app().test_client()
+        revision = deepcopy(self.batch)
+        revision.update(batch_id=snapshot()['batch_id'], revision=2)
+        revision['measurements'][0].update(diameter_cm=7, median_cm=7)
+        message = {'op': 'submit_daily', 'token': TOKEN, 'snapshot': revision}
+        self.assertEqual(public.post('/api/ingest', json=message).status_code, 404)
+        self.assertEqual(public.get('/api/data').json['latest_dist'], [6.2])
+        self.assertEqual(private.post('/api/ingest', json=message).status_code, 200)
+        self.assertEqual(public.get('/api/data').json['latest_dist'], [7])
+
+    def test_public_rejects_nonsynthetic_configuration_and_mixed_database(self):
+        with self.assertRaises(ValueError):
+            self.app(provenance='operator_provided')
+        client = self.app().test_client()
+        self.assertEqual(client.get('/api/data').status_code, 200)
+        commit_snapshot(self.db, snapshot(dataset_provenance='operator_provided'))
+        self.assertEqual(client.get('/api/data').status_code, 503)
+        self.assertEqual(client.get('/api/anomalies').status_code, 503)

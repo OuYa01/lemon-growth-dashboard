@@ -46,6 +46,38 @@ class DeploymentTests(unittest.TestCase):
             run_dashboard.backup_database(self.source, self.target)
         self.assertFalse(self.target.exists())
 
+    def test_public_runner_does_not_open_writer_token(self):
+        import os
+        import sys
+        from types import SimpleNamespace
+        (self.root / 'logs').mkdir()
+        (self.root / 'config.json').write_text(
+            '{"device_id":"demo","experiment_id":"run","provenance":"synthetic"}', encoding='utf-8')
+        observed = []
+
+        def listener(app, **options):
+            observed.append((options, dict(os.environ)))
+
+        with patch.object(run_dashboard, 'ROOT', self.root), \
+                patch.object(run_dashboard, 'read_token', side_effect=AssertionError('credential read')) as token, \
+                patch.object(run_dashboard.logging, 'basicConfig') as log, \
+                patch.object(sys, 'path', list(sys.path)), \
+                patch.dict(sys.modules, {'server': SimpleNamespace(app=object()),
+                                         'waitress': SimpleNamespace(serve=listener)}), \
+                patch.dict(os.environ, {'LEMON_INGEST_TOKEN': 'dummy'}, clear=True):
+            try:
+                self.assertEqual(run_dashboard.serve(public=True), 1)
+            finally:
+                log.call_args_list[0].kwargs['handlers'][0].close()
+        token.assert_not_called()
+        self.assertEqual(len(observed), 1)
+        options, env = observed[0]
+        self.assertEqual(options['listen'], '127.0.0.1:8788')
+        self.assertEqual(env['LEMON_PUBLIC_READ_ONLY'], '1')
+        self.assertEqual(env['LEMON_INGEST_DB'],
+                         str(self.root.parent / 'LemonDashboard' / 'state' / 'ingestion.sqlite3'))
+        self.assertNotIn('LEMON_INGEST_TOKEN', env)
+
     def test_service_uses_loopback_and_clears_secret_before_serving(self):
         import os
         import sys

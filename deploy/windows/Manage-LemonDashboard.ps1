@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory, Position=0)]
     [ValidateSet('Install','Status','Start','Stop','Restart','Uninstall','Backup','SetToken')]
     [string]$Action,
+    [switch]$Public,
     [string]$PythonExe,
     [string]$SourceDatabase,
     [string]$DeviceId,
@@ -14,11 +15,16 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$taskName = 'LemonDashboard'
-$root = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'LemonDashboard'
+$taskName = if ($Public) { 'LemonDashboardPublic' } else { 'LemonDashboard' }
+$port = if ($Public) { 8788 } else { 8787 }
+$programData = [Environment]::GetFolderPath('CommonApplicationData')
+$root = Join-Path $programData $taskName
+$privateState = Join-Path $programData 'LemonDashboard\state'
+$networkService = [Security.Principal.SecurityIdentifier]::new('S-1-5-20')
 $runner = Join-Path $root 'app\run_dashboard.py'
 $database = Join-Path $root 'state\ingestion.sqlite3'
-$localService = [Security.Principal.SecurityIdentifier]::new('S-1-5-19')
+$serviceSid = if ($Public) { $networkService } else { [Security.Principal.SecurityIdentifier]::new('S-1-5-19') }
+$serviceName = if ($Public) { 'NETWORKSERVICE' } else { 'LOCALSERVICE' }
 $admins = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
 $system = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
 
@@ -32,12 +38,12 @@ function New-ProtectedDirectory([string]$Path, [ValidateSet('Read','Write','Admi
     }
     if ($Access -eq 'Read') {
         $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
-            $localService, 'ReadAndExecute', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+            $serviceSid, 'ReadAndExecute', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
     } elseif ($Access -eq 'Write') {
         $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
-            $localService, 'ReadAndExecute,Write', 'None', 'None', 'Allow'))
+            $serviceSid, 'ReadAndExecute,Write', 'None', 'None', 'Allow'))
         $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
-            $localService, 'Modify', 'ContainerInherit,ObjectInherit', 'InheritOnly', 'Allow'))
+            $serviceSid, 'Modify', 'ContainerInherit,ObjectInherit', 'InheritOnly', 'Allow'))
     }
     [IO.FileSystemAclExtensions]::CreateDirectory($acl, $Path) | Out-Null
 }
@@ -54,12 +60,43 @@ function Assert-ProtectedRoot {
     $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
     if ($rules.Count -ne 3) { throw 'Deployment root has unexpected access rules.' }
     foreach ($rule in $rules) {
-        $expected = if ($rule.IdentityReference -eq $localService) { 'ReadAndExecute,Synchronize' } else { 'FullControl' }
-        if ($rule.IdentityReference -notin @($admins,$system,$localService) -or
+        $expected = if ($rule.IdentityReference -eq $serviceSid) { 'ReadAndExecute,Synchronize' } else { 'FullControl' }
+        if ($rule.IdentityReference -notin @($admins,$system,$serviceSid) -or
             $rule.AccessControlType -ne 'Allow' -or $rule.FileSystemRights -ne [Security.AccessControl.FileSystemRights]$expected) {
             throw 'Deployment root has unexpected access rules.'
         }
     }
+}
+
+function Set-PublicDatabaseAccess([bool]$Enable) {
+    # Only share the database directory. Credential, app config and logs keep their private ACLs.
+    foreach ($path in @((Split-Path -Parent $privateState), $privateState)) {
+        $item = Get-Item -LiteralPath $path
+        if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'The private deployment and database directories must be real directories.'
+        }
+    }
+    $acl = Get-Acl -LiteralPath $privateState
+    if (-not $acl.AreAccessRulesProtected -or $acl.GetOwner([Security.Principal.SecurityIdentifier]) -notin @($admins,$system)) {
+        throw 'The private database directory must have its original protected ACL.'
+    }
+    $rule = [Security.AccessControl.FileSystemAccessRule]::new(
+        $networkService, 'ReadAndExecute', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+    if ($Enable) {
+        $db = Get-Item -LiteralPath (Join-Path $privateState 'ingestion.sqlite3')
+        if ($db.PSIsContainer -or ($db.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            (Get-Acl -LiteralPath $db.FullName).AreAccessRulesProtected) {
+            throw 'The private database must be a regular file inheriting the state-directory ACL.'
+        }
+        $acl.SetAccessRule($rule)
+    } else {
+        $acl.RemoveAccessRuleSpecific($rule)
+    }
+    Set-Acl -LiteralPath $privateState -AclObject $acl
+}
+
+if ($Public -and $Action -in @('Backup','SetToken')) {
+    throw 'Run this action on the private instance without -Public.'
 }
 
 function Set-WriterToken {
@@ -93,12 +130,12 @@ function Stop-Dashboard {
     Disable-ScheduledTask -TaskName $taskName | Out-Null
     if ($task.State -eq 'Running') { Stop-ScheduledTask -TaskName $taskName }
     for ($attempt=0; $attempt -lt 30; $attempt++) {
-        if (-not (Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort 8787 -State Listen -ErrorAction SilentlyContinue)) {
+        if (-not (Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort $port -State Listen -ErrorAction SilentlyContinue)) {
             return
         }
         Start-Sleep -Milliseconds 500
     }
-    throw 'Port 8787 is still listening. Check for a running dashboard or another process.'
+    throw "Port $port is still listening. Check for a running dashboard or another process."
 }
 
 function Start-Dashboard {
@@ -109,7 +146,10 @@ function Start-Dashboard {
 if ($Action -eq 'Install') {
     if (Test-Path -LiteralPath $root) { throw "Deployment directory already exists: $root. Preserve it and see README.md." }
     if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) { throw 'Task already exists.' }
-    if (-not $PythonExe -or -not $SourceDatabase) { throw 'Install requires -PythonExe and -SourceDatabase.' }
+    if (-not $PythonExe -or (-not $Public -and -not $SourceDatabase)) { throw 'Install requires -PythonExe and private installs require -SourceDatabase.' }
+    if ($Public -and ($SourceDatabase -or $Provenance -ne 'synthetic')) {
+        throw 'Public install uses the existing private synthetic database and accepts no -SourceDatabase.'
+    }
     foreach ($value in @($DeviceId,$ExperimentId)) {
         if ($value -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\z') { throw 'Device and experiment IDs are required.' }
     }
@@ -119,16 +159,22 @@ if ($Action -eq 'Install') {
         [IO.Path]::GetFileName($python) -ne 'python.exe') {
         throw 'Use an all-users CPython python.exe installed under Program Files.'
     }
-    $source = (Get-Item -LiteralPath $SourceDatabase).FullName
-    if (Get-NetTCPConnection -LocalPort 8787 -State Listen -ErrorAction SilentlyContinue) {
-        throw 'Stop the existing Waitress process before copying its database.'
+    $source = if ($Public) { Join-Path $privateState 'ingestion.sqlite3' } else { (Get-Item -LiteralPath $SourceDatabase).FullName }
+    if (Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue) {
+        throw "Port $port is already in use."
+    }
+    if ($Public) {
+        & $python -I -B (Join-Path $PSScriptRoot 'run_dashboard.py') check-public $source
+        if ($LASTEXITCODE -ne 0) { throw 'Public install requires the existing synthetic-only private database.' }
     }
 
     New-ProtectedDirectory $root Read
     Assert-ProtectedRoot
-    New-ProtectedDirectory (Join-Path $root 'state') Write
     New-ProtectedDirectory (Join-Path $root 'logs') Write
-    New-ProtectedDirectory (Join-Path $root 'backups') Admin
+    if (-not $Public) {
+        New-ProtectedDirectory (Join-Path $root 'state') Write
+        New-ProtectedDirectory (Join-Path $root 'backups') Admin
+    }
     $app = Join-Path $root 'app'
     New-Item -ItemType Directory -Path $app | Out-Null
     $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
@@ -147,15 +193,19 @@ if ($Action -eq 'Install') {
         & $icacls $path /reset /T /Q
         if ($LASTEXITCODE -ne 0) { throw 'Could not apply deployment ACLs.' }
     }
-    & $python -I -B $runner backup $source $database
-    if ($LASTEXITCODE -ne 0) { throw 'Database migration failed. The original database remains in place.' }
+    if (-not $Public) {
+        & $python -I -B $runner backup $source $database
+        if ($LASTEXITCODE -ne 0) { throw 'Database migration failed. The original database remains in place.' }
+    }
     @{device_id=$DeviceId; experiment_id=$ExperimentId; provenance=$Provenance} |
         ConvertTo-Json | Set-Content -LiteralPath (Join-Path $root 'config.json') -Encoding utf8
     Set-Content -LiteralPath (Join-Path $root 'python.path') -Value $python -Encoding utf8
-    Set-WriterToken
+    if (-not $Public) { Set-WriterToken }
 
-    $process = New-ScheduledTaskAction -Execute $python -Argument ('-I -B "' + $runner + '"') -WorkingDirectory $app
-    $principal = New-ScheduledTaskPrincipal -UserId 'LOCALSERVICE' -LogonType ServiceAccount -RunLevel Limited
+    $arguments = '-I -B "' + $runner + '"'
+    if ($Public) { $arguments += ' public' }
+    $process = New-ScheduledTaskAction -Execute $python -Argument $arguments -WorkingDirectory $app
+    $principal = New-ScheduledTaskPrincipal -UserId $serviceName -LogonType ServiceAccount -RunLevel Limited
     $boot = New-ScheduledTaskTrigger -AtStartup
     $options = @{
         ExecutionTimeLimit = [TimeSpan]::Zero
@@ -166,7 +216,16 @@ if ($Action -eq 'Install') {
     }
     $settings = New-ScheduledTaskSettingsSet @options
     Register-ScheduledTask -TaskName $taskName -Action $process -Principal $principal -Trigger $boot -Settings $settings | Out-Null
-    Start-Dashboard
+    try {
+        if ($Public) { Set-PublicDatabaseAccess $true }
+        Start-Dashboard
+    } catch {
+        if ($Public) {
+            # Keep a failed installation disabled and allow Uninstall to remove its ACL.
+            Disable-ScheduledTask -TaskName $taskName | Out-Null
+        }
+        throw
+    }
     Write-Output "Task created. Run Status to verify startup. Original database: $source"
     return
 }
@@ -178,7 +237,11 @@ switch ($Action) {
             @{n='Identity';e={$_.Principal.UserId}}
         Get-ScheduledTaskInfo -TaskName $taskName | Select-Object LastRunTime, LastTaskResult
         try {
-            Invoke-RestMethod 'http://127.0.0.1:8787/api/status' -TimeoutSec 5
+            if ($Public) {
+                (Invoke-RestMethod "http://127.0.0.1:$port/api/data" -TimeoutSec 5).summary
+            } else {
+                Invoke-RestMethod "http://127.0.0.1:$port/api/status" -TimeoutSec 5
+            }
         } catch { Write-Warning 'Dashboard status endpoint is unavailable.' }
         $log = Join-Path $root 'logs\dashboard.log'
         if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 15 }
@@ -189,9 +252,14 @@ switch ($Action) {
     'SetToken' { Set-WriterToken; Stop-Dashboard; Start-Dashboard }
     'Uninstall' {
         Stop-Dashboard
+        if ($Public) { Set-PublicDatabaseAccess $false }
         Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
-        Remove-Item -LiteralPath (Join-Path $root 'writer.dpapi')
-        Write-Output "Task and saved writer token removed. Database, logs and backups retained in $root."
+        if ($Public) {
+            Write-Output "Public task and its database access removed. Public logs retained in $root."
+        } else {
+            Remove-Item -LiteralPath (Join-Path $root 'writer.dpapi')
+            Write-Output "Task and saved writer token removed. Database, logs and backups retained in $root."
+        }
     }
     'Backup' {
         $python = (Get-Content -LiteralPath (Join-Path $root 'python.path') -Raw).Trim()

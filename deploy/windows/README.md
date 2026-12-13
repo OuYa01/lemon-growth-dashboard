@@ -106,3 +106,5 @@ Run local software tests from a clean configuration:
 ~~~powershell
 python -B -m unittest discover -v
 ~~~
+
+See [Public synthetic dashboard](PUBLIC.md) for the separate port 8788 task and Funnel instructions.

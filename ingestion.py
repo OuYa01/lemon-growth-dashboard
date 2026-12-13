@@ -60,7 +60,7 @@ def commit_snapshot(db_path, batch):
     return None
 
 
-def latest_snapshots(db_path, scope):
+def latest_snapshots(db_path, scope, *, synthetic_only=False):
     """Read a consistent view of the latest committed batch per scoped day."""
     try:
         db_path.stat()
@@ -68,8 +68,13 @@ def latest_snapshots(db_path, scope):
         return []
     uri = db_path.resolve().as_uri() + '?mode=ro'
     with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
+        # Keep the synthetic-only check and snapshot query in one read transaction.
+        db.execute("BEGIN")
         if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'daily_batches'").fetchone() is None:
             return []
+        if synthetic_only and (scope["dataset_provenance"] != "synthetic" or db.execute(
+                "SELECT 1 FROM daily_batches WHERE dataset_provenance <> 'synthetic' LIMIT 1").fetchone()):
+            raise ValueError("The public database must contain only synthetic data")
         rows = db.execute("""
             SELECT b.date, b.revision, b.batch_id, b.snapshot_json
             FROM daily_batches AS b

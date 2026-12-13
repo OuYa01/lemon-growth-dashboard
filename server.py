@@ -19,6 +19,7 @@ import numpy as np
 import pandas as pd
 from flask import Flask, abort, jsonify, render_template
 from flask_cors import CORS
+from werkzeug.wrappers import Response as WSGIResponse
 
 from ingestion import DEFAULT_DB, latest_snapshots, register_ingestion
 from sync_measurements import COLUMNS, SCOPE, configuration, csv_path
@@ -36,10 +37,23 @@ CONF_THRESHOLD = 0.70
 # Far above the monitor capture range (up to 11 cm). Bounds the chart tick loops.
 MAX_DIRECT_CHART_CM = 1000.0
 MODE = os.environ.get("LEMON_MODE", "demo")
+PUBLIC_READ_ONLY = os.environ.get("LEMON_PUBLIC_READ_ONLY") == "1"
+PUBLIC_PATHS = frozenset({"/", "/api/data", "/api/anomalies", "/static/dashboard.js", "/static/style.css"})
+
+
+def public_routes(application):
+    """Default-deny requests before dispatch, including any future Flask routes."""
+    def restricted(environ, start_response):
+        if environ.get("REQUEST_METHOD") not in ("GET", "HEAD") or environ.get("PATH_INFO") not in PUBLIC_PATHS:
+            return WSGIResponse("Not found", status=404, mimetype="text/plain")(environ, start_response)
+        return application(environ, start_response)
+    return restricted
 if MODE not in ("demo", "remote", "direct"):
     raise ValueError("LEMON_MODE must be demo, remote or direct")
 REMOTE_SCOPE = configuration() if MODE in ("remote", "direct") else None
 DIRECT_DB = Path(os.environ.get("LEMON_INGEST_DB", DEFAULT_DB))
+if PUBLIC_READ_ONLY and (MODE != "direct" or REMOTE_SCOPE["dataset_provenance"] != "synthetic"):
+    raise ValueError("Public mode requires a direct synthetic dataset")
 if MODE == "remote":
     CSV_PATH = csv_path(REMOTE_SCOPE)
 
@@ -49,14 +63,17 @@ app = Flask(__name__,
             static_folder=os.path.join(BASE_DIR, "static"))
 if REMOTE_SCOPE is None:
     CORS(app, resources={r"^/(?!api/ingest$).*": {"origins": "*"}})
-register_ingestion(app)
+if PUBLIC_READ_ONLY:
+    app.wsgi_app = public_routes(app.wsgi_app)
+else:
+    register_ingestion(app)
 
 
 # ── Data loading ──────────────────────────────────────────────────
 def load_raw() -> tuple[pd.DataFrame, str]:
     if MODE == "direct":
         try:
-            snapshots = latest_snapshots(DIRECT_DB, REMOTE_SCOPE)
+            snapshots = latest_snapshots(DIRECT_DB, REMOTE_SCOPE, synthetic_only=PUBLIC_READ_ONLY)
         except (OSError, ValueError, sqlite3.Error):
             abort(503, description="Direct measurements unavailable. Check the ingestion database.")
         rows = [
@@ -300,4 +317,4 @@ if __name__ == "__main__":
         print("  CSV unavailable. Run sync_measurements.py." if REMOTE_SCOPE is not None
               else "  CSV unavailable. Demo fallback can be used.")
         print(f"     Expected file at: {CSV_PATH}\n")
-    app.run(host="127.0.0.1", debug=False, port=5000)
+    app.run(host="127.0.0.1", debug=False, port=8788 if PUBLIC_READ_ONLY else 5000)
