@@ -104,6 +104,14 @@ def change_writer(path, action, scope, digest=None, *, reader_logins=()):
         db.execute(GRANTS)
         db.execute(SCHEMA)
         if action in ('create', 'provision'):
+            if action == 'provision':
+                existing = db.execute(
+                    'SELECT reader_logins FROM experiment_writers WHERE scope_id = ?', (key,)
+                ).fetchone()
+                if existing is not None:
+                    if contract.loads(existing[0]) != sorted(logins):
+                        raise ValueError('Experiment already exists with different reader grants; use SetReaders.')
+                    return key
             db.execute('INSERT INTO experiment_writers VALUES (?, ?, ?, ?, ?, ?)',
                        (key, *(scope[k] for k in SCOPE), digest, json.dumps(sorted(logins))))
         elif action == 'readers':

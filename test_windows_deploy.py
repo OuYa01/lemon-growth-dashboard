@@ -66,6 +66,45 @@ class DeploymentTests(unittest.TestCase):
         self.assertNotEqual(run_dashboard.database_manifest(installed), expected)
         self.assertEqual(run_dashboard.database_manifest(self.source), expected)
 
+    def test_installed_create_experiment_retries_and_reports_safe_diagnostics(self):
+        import shutil
+        import subprocess
+        import sys
+
+        app = self.root / 'app'
+        app.mkdir()
+        repo = Path(__file__).resolve().parent
+        for name in ('scope_store.py', 'daily_contract.py', 'ingestion.py'):
+            shutil.copyfile(repo / name, app / name)
+        shutil.copyfile(run_dashboard.__file__, app / 'run_dashboard.py')
+        config = self.root / 'config.json'
+        config.write_text('{"device_id":"audit-pi","experiment_id":"audit-10d","provenance":"synthetic"}')
+        command = [sys.executable, '-I', '-B', str(app / 'run_dashboard.py'), 'writer',
+                   'provision', 'audit-pi', 'automation-test-01', 'synthetic']
+
+        def invoke():
+            return subprocess.run(command, capture_output=True, text=True, timeout=10)
+
+        missing = invoke()
+        self.assertEqual(missing.returncode, 2)
+        self.assertIn('Expected the existing private experiment storage', missing.stderr)
+        state = self.root / 'experiment-state'
+        state.mkdir()
+        first = invoke()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        prior = run_dashboard.database_manifest(state / 'experiments.sqlite3')
+        repeated = invoke()
+        self.assertEqual(repeated.returncode, 0, repeated.stderr)
+        self.assertEqual(run_dashboard.database_manifest(state / 'experiments.sqlite3'), prior)
+
+        database = state / 'experiments.sqlite3'
+        database.unlink()
+        database.write_bytes(b'corrupt-sqlite-fixture')
+        invalid = invoke()
+        self.assertEqual(invalid.returncode, 2)
+        self.assertIn('SQLITE_NOTADB', invalid.stderr)
+        self.assertNotIn('corrupt-sqlite-fixture', invalid.stderr)
+
     def test_public_runner_does_not_open_writer_token(self):
         import os
         import sys

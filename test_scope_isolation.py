@@ -192,6 +192,15 @@ class ExperimentIsolation(unittest.TestCase):
         self.assertEqual(fresh.status_code, 200)
         self.assertEqual(run_dashboard.database_manifest(self.additional)['batches'], 1)
 
+    def test_provision_retry_preserves_writer_and_refuses_reader_changes(self):
+        expected = run_dashboard.database_manifest(self.additional)
+        self.assertEqual(change_writer(self.additional, 'provision', TRIAL), self.trial)
+        self.assertEqual(change_writer(self.additional, 'provision', RESEARCH,
+                                       reader_logins=[RESEARCH_LOGIN]), self.research)
+        with self.assertRaisesRegex(ValueError, 'different reader grants'):
+            change_writer(self.additional, 'provision', RESEARCH, reader_logins=['other@example.invalid'])
+        self.assertEqual(run_dashboard.database_manifest(self.additional), expected)
+
     def test_backup_restore_preserves_data_and_grants_and_refuses_overwrite(self):
         self.post(RESEARCH_WRITER, batch(**RESEARCH))
         self.post(TRIAL_WRITER, batch(**TRIAL))

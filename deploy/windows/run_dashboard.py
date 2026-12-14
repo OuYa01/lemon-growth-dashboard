@@ -143,6 +143,41 @@ def manage_writer(action, device, experiment, provenance, *reader_logins):
                   reader_logins=reader_logins)
 
 
+def writer_diagnostic(exc):
+    """Report actionable failures without printing credentials or configuration values."""
+    if isinstance(exc, sqlite3.Error):
+        code = getattr(exc, 'sqlite_errorname', type(exc).__name__)
+        if isinstance(exc, sqlite3.IntegrityError):
+            detail = 'Check for an existing scope or writer.'
+        elif code.startswith(('SQLITE_CANTOPEN', 'SQLITE_READONLY', 'SQLITE_PERM', 'SQLITE_IOERR')):
+            detail = 'Check write access to experiment-state, the database and SQLite journal files.'
+        elif code.startswith(('SQLITE_BUSY', 'SQLITE_LOCKED')):
+            detail = 'The experiment database is busy; retry.'
+        else:
+            detail = 'Check the private experiment database and schema.'
+        return f'{code}: {detail}'
+    if isinstance(exc, OSError):
+        return (f'{type(exc).__name__} (errno {exc.errno}): '
+                'Check installed config.json and permissions on the private experiment store.')
+    if isinstance(exc, (getpass.GetPassWarning, EOFError)):
+        return 'A secure interactive console is required for this writer action.'
+    if isinstance(exc, (KeyError, json.JSONDecodeError)):
+        return 'The installed config.json is malformed or missing a required field.'
+    if str(exc) in {
+        'Experiment already exists with different reader grants; use SetReaders.',
+        'Expected the existing private experiment storage',
+        'Use legacy writer management for the default scope',
+        'Invalid writer or reader operation',
+        'Invalid Tailscale reader login list',
+        'Unsupported private experiment provenance',
+        'Use a fresh 32-byte random writer token in lowercase hex',
+        'Generate a different writer for this scope',
+        'Unknown scope or unchanged writer',
+    }:
+        return str(exc)
+    return 'Invalid scope arguments or experiment configuration.'
+
+
 def serve(*, public=False):
     handler = RotatingFileHandler(ROOT / 'logs' / 'dashboard.log', maxBytes=5_000_000,
                                   backupCount=3, encoding='utf-8')
@@ -199,8 +234,8 @@ if __name__ == '__main__':
         load_admin_modules()
         try:
             manage_writer(*sys.argv[2:])
-        except (OSError, ValueError, KeyError, sqlite3.Error, getpass.GetPassWarning, EOFError):
-            print('Writer operation refused. Check the scope, protected store and secure console.', file=sys.stderr)
+        except (OSError, ValueError, KeyError, sqlite3.Error, getpass.GetPassWarning, EOFError) as exc:
+            print(f'Experiment operation refused: {writer_diagnostic(exc)}', file=sys.stderr)
             raise SystemExit(2)
         print('Experiment access updated.')
     elif sys.argv[1:] == ['public']:
