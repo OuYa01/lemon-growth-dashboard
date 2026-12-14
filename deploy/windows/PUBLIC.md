@@ -1,12 +1,80 @@
-# Public synthetic dashboard on Windows
+# Public dashboard on Windows
 
-Use this only for a synthetic database on an approved test workstation.
+For the approved laboratory research scope, use the procedure below.
+The later synthetic instructions remain available for demonstration installs.
 The public process has no visitor login. Its allowed routes are GET and HEAD
 for /, /api/data, /api/anomalies, /static/dashboard.js and /static/style.css.
 It denies all other routes and methods, including /api/ingest, /api/status
 and the server CSV endpoint. The chart filters and browser CSV export still
 work from the synthetic chart data. Public responses can reveal the selected
 device and experiment labels. Use synthetic labels too.
+
+## Publish the approved research experiment
+
+The public service requests chart fields for one explicitly approved scope
+from the private service over localhost. The private service reads the latest
+committed revisions in the existing experiment SQLite database. The public
+account receives no access to that database or to writer configuration.
+The chart uses the existing confidence filter and refreshes every minute
+while the page is visible. The page labels the data as laboratory research.
+
+Use elevated PowerShell 7 on the workstation after installing the reviewed
+feature branch. Confirm the experiment has the exact operator_provided
+provenance and that its private viewer list and Pi grant are configured.
+If it has already been provisioned, reuse it. If it is new, use:
+
+~~~powershell
+$root = 'E:\CitrusGrowthMonitor'
+Set-Location "$root\repository"
+$manage = '.\deploy\windows\Manage-LemonDashboard.ps1'
+$scope = @{ DeploymentRoot = $root; DeviceId = 'citrus-pi-01';
+            ExperimentId = 'lab-handover-P0'; Provenance = 'operator_provided' }
+$readers = @((Read-Host 'Approved private Tailscale reader login'))
+& $manage CreateExperiment @scope -ReaderLogin $readers
+~~~
+
+Keep the existing Tailscale policy rules. If the Pi's ingest grant currently
+contains only the synthetic scope, add this exact object to the existing
+Pi-only capability list. Keep the same source node and private destination.
+
+~~~json
+{"device_id":"citrus-pi-01","experiment_id":"lab-handover-P0","dataset_provenance":"operator_provided"}
+~~~
+
+Back up the experiment database and retain the verified copy off the
+physical disk. Then disable Funnel while switching the public scope.
+The private upgrade briefly restarts the private service.
+
+~~~powershell
+& $manage BackupExperiments -DeploymentRoot $root
+tailscale funnel --https=8443 off
+if ($LASTEXITCODE -ne 0) { throw 'Cannot disable Funnel' }
+& $manage UpgradePrivate -DeploymentRoot $root
+& $manage PublishResearch -Public @scope
+$view = Invoke-RestMethod 'http://127.0.0.1:8788/api/data'
+$view._meta
+$view.summary
+(Invoke-WebRequest 'http://127.0.0.1:8788/api/ingest' -Method Post -SkipHttpErrorCheck).StatusCode
+~~~
+
+Check for citrus-pi-01 / lab-handover-P0 / operator_provided, demo false,
+and HTTP 404. The dashboard can be empty until it receives valid research
+measurements. Confirm private Serve still routes HTTPS 443 to 8787, then
+restore Funnel solely to port 8788:
+
+~~~powershell
+tailscale serve status
+tailscale funnel --bg --https=8443 http://127.0.0.1:8788
+if ($LASTEXITCODE -ne 0) { throw 'Cannot enable the approved public dashboard' }
+tailscale funnel status
+~~~
+
+Verify the public URL from an off-tailnet browser, including HTTP 404 on
+POST /api/ingest and a chart update after a new approved upload. To suspend
+publication, turn off Funnel on 8443 and stop the public task. The private
+dataset, ingest grant and pending uploads stay in place. After a Windows
+reinstall, restore the private experiment database and repeat these steps to
+reapprove publication. [Tailnet ingestion configuration](TAILNET_INGESTION.md)
 
 ## Local installation
 
@@ -118,5 +186,5 @@ tailscale serve status
 ~~~
 
 [Additional experiment scopes](EXPERIMENTS.md) use a separate private database.
-The public instance continues to read its pinned synthetic scope from the
-original database.
+In demonstration mode the public instance reads its pinned synthetic scope
+from the original database.

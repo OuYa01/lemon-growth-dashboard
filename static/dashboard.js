@@ -2,6 +2,8 @@
 
 // ── Config ────────────────────────────────────────────────────────
 const API_BASE = '';
+const publicResearch = document.body.dataset.publicResearch === 'true';
+let fetching = false;
 const activeScope = document.querySelector('#experiment-scope option[selected]')?.value;
 const scopeQuery = activeScope ? '?' + new URLSearchParams({ scope: activeScope }) : '';
 
@@ -38,16 +40,23 @@ function hideLoading() {
 }
 
 // FETCH
-async function fetchAndRender() {
+async function fetchAndRender(background) {
+  if (fetching) return;
+  fetching = true;
   setLoading(20, 'Connecting to server…');
   try {
     setLoading(40, 'Fetching measurements…');
     const res = await fetch(`${API_BASE}/api/data${scopeQuery}`);
     if (!res.ok) throw new Error(res.status === 503 ?
-      'Synchronized measurements unavailable. Run sync_measurements.py, then refresh.' :
+      (publicResearch ? 'Research measurements are temporarily unavailable.' :
+       'Synchronized measurements unavailable. Run sync_measurements.py, then refresh.') :
       `Server returned ${res.status}`);
     setLoading(70, 'Processing data…');
-    G = await res.json();
+    const incoming = await res.json();
+    if (background === true && !document.getElementById('status-pill').classList.contains('error') &&
+        JSON.stringify([incoming.fleet_daily, incoming.lemon_daily, incoming.latest_dist, incoming.summary]) ===
+        JSON.stringify([G.fleet_daily, G.lemon_daily, G.latest_dist, G.summary])) return;
+    G = incoming;
     document.getElementById('error-banner').style.display = 'none';
     document.getElementById('status-pill').classList.remove('error');
     document.getElementById('status-text').textContent = G._meta.scope ? 'Synchronized' : 'Local';
@@ -80,6 +89,8 @@ async function fetchAndRender() {
     document.getElementById('status-pill').classList.add('error');
     document.getElementById('status-text').textContent = 'Unavailable';
     hideLoading();
+  } finally {
+    fetching = false;
   }
 }
 
@@ -872,6 +883,7 @@ function drawChart4(fleet) {
 
 // INIT
 window.addEventListener('load', fetchAndRender);
+if (publicResearch) setInterval(() => { if (!document.hidden) fetchAndRender(true); }, 60_000);
 window.addEventListener('resize', () => {
   if (!G.fleet_daily?.length || document.getElementById('measurement-panels').hidden) return;
   drawMinimap();

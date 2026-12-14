@@ -7,7 +7,7 @@
   <link href="https://fonts.googleapis.com/css2?family=DM+Serif+Display:ital@0;1&family=DM+Mono:wght@300;400;500&family=Instrument+Sans:wght@300;400;500;600&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/static/style.css">
 </head>
-<body>
+<body{% if public_research %} data-public-research="true"{% endif %}>
 
 <!-- ── Loading screen ─────────────────────────────────────── -->
 <div id="loading-screen">
@@ -54,6 +54,9 @@
     Demonstration dataset
   </div>
 
+  {% if public_research %}
+  <p>Laboratory research measurements</p>
+  {% endif %}
   <div id="measurement-panels">
   <!-- ── KPI strip ──────────────────────────────────────── -->
   <div class="kpi-strip">

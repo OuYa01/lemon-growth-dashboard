@@ -4,7 +4,7 @@
 param(
     [Parameter(Mandatory, Position=0)]
     [ValidateSet('Install','Status','Start','Stop','Restart','Uninstall','Backup','SetToken','Initialize',
-                 'UpgradePrivate','CreateExperiment','CreateWriter','RotateWriter','RevokeWriter','SetReaders','BackupExperiments','RestoreExperiments')]
+                 'UpgradePrivate','PublishResearch','CreateExperiment','CreateWriter','RotateWriter','RevokeWriter','SetReaders','BackupExperiments','RestoreExperiments')]
     [string]$Action,
     [switch]$Public,
     [string]$DeploymentRoot,
@@ -113,6 +113,9 @@ function Set-PublicDatabaseAccess([bool]$Enable) {
     Set-Acl -LiteralPath $privateState -AclObject $acl
 }
 
+if ($Action -eq 'PublishResearch' -and -not $Public) {
+    throw 'PublishResearch requires -Public and an explicit approved research scope.'
+}
 if ($Public -and $Action -in @('Backup','SetToken','UpgradePrivate','CreateExperiment','CreateWriter','RotateWriter',
                                'RevokeWriter','SetReaders','BackupExperiments','RestoreExperiments')) {
     throw 'Run this action on the private instance without -Public.'
@@ -204,17 +207,34 @@ function Initialize-ExperimentState {
     }
 }
 
-function Wait-PrivateDashboard($Scope) {
+function Wait-DashboardScope($Scope) {
     for ($attempt=0; $attempt -lt 20; $attempt++) {
         try {
-            $view = Invoke-RestMethod 'http://127.0.0.1:8787/api/data' -TimeoutSec 2
+            $view = Invoke-RestMethod "http://127.0.0.1:$port/api/data" -TimeoutSec 2
             if ($view._meta.scope.device_id -ceq $Scope.device_id -and
                 $view._meta.scope.experiment_id -ceq $Scope.experiment_id -and
                 $view._meta.scope.dataset_provenance -ceq $Scope.dataset_provenance) { return }
         } catch { }
         Start-Sleep -Seconds 1
     }
-    throw 'The private dashboard did not serve its original default scope.'
+    throw 'The dashboard did not serve the expected scope.'
+}
+
+function Write-DeploymentBytes([string]$Path, [byte[]]$Bytes) {
+    $temp = Join-Path (Split-Path -Parent $Path) ([IO.Path]::GetRandomFileName())
+    try {
+        [IO.File]::WriteAllBytes($temp, $Bytes)
+        [IO.File]::Move($temp, $Path, $true)
+    } finally {
+        if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp }
+    }
+}
+
+function Assert-FunnelOffline {
+    $status = & tailscale serve status --json
+    if ($LASTEXITCODE -ne 0 -or (Test-LemonPublicMapping ($status | ConvertFrom-Json -AsHashtable))) {
+        throw 'Turn off public Funnel on port 8443 before changing the published experiment.'
+    }
 }
 
 function Stop-Dashboard {
@@ -359,10 +379,33 @@ if ($Action -eq 'Install') {
 if ($custom) { Assert-ProtectedRoot -Path $base -BaseOnly }
 Assert-ProtectedRoot
 switch ($Action) {
-    'UpgradePrivate' {
-        $before = (Invoke-RestMethod 'http://127.0.0.1:8787/api/data' -TimeoutSec 5)._meta.scope
-        if (-not $before.device_id) { throw 'Expected a running private direct dashboard.' }
-        Initialize-ExperimentState
+    { $_ -in @('UpgradePrivate','PublishResearch') } {
+        $publishing = $Action -eq 'PublishResearch'
+        $before = (Invoke-RestMethod "http://127.0.0.1:$port/api/data" -TimeoutSec 5)._meta.scope
+        if (-not $before.device_id) { throw 'Expected a running direct dashboard.' }
+        $expected = $before
+        if ($publishing) {
+            Assert-FunnelOffline
+            if ($Provenance -cne 'operator_provided' -or
+                $DeviceId -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\z' -or
+                $ExperimentId -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\z') {
+                throw 'Select the approved device, experiment and operator_provided provenance.'
+            }
+            $expected = @{device_id=$DeviceId; experiment_id=$ExperimentId; dataset_provenance=$Provenance}
+            $privateRoot = Join-Path $base 'LemonDashboard'
+            $privateItem = Get-Item -LiteralPath $privateRoot
+            if (-not $privateItem.PSIsContainer -or ($privateItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw 'Expected a real private deployment directory.'
+            }
+            $approval = Join-Path $privateRoot 'published-research.json'
+            $config = Join-Path $root 'config.json'
+            $previousConfig = [IO.File]::ReadAllBytes($config)
+            $previousApproval = if (Test-Path -LiteralPath $approval) { [IO.File]::ReadAllBytes($approval) }
+            $approvedConfig = @{device_id=$DeviceId; experiment_id=$ExperimentId
+                                provenance=$Provenance; publish_research=$true}
+        } else {
+            Initialize-ExperimentState
+        }
         $app = Join-Path $root 'app'
         $id = [guid]::NewGuid().ToString('N')
         $staging = Join-Path $root "app-staged-$id"
@@ -375,8 +418,18 @@ switch ($Action) {
         try {
             [IO.Directory]::Move($app, $previous)
             [IO.Directory]::Move($staging, $app)
+            if ($publishing) {
+                Write-DeploymentBytes $approval ([Text.Encoding]::UTF8.GetBytes(($expected | ConvertTo-Json -Compress)))
+                Write-DeploymentBytes $config ([Text.Encoding]::UTF8.GetBytes(($approvedConfig | ConvertTo-Json -Compress)))
+                Set-PublicDatabaseAccess $false
+            }
             Start-Dashboard
-            Wait-PrivateDashboard $before
+            Wait-DashboardScope $expected
+            if ($publishing) {
+                $post = Invoke-WebRequest 'http://127.0.0.1:8788/api/ingest' -Method Post -SkipHttpErrorCheck -TimeoutSec 3
+                if ([int]$post.StatusCode -ne 404) { throw 'Public ingestion must return 404.' }
+                Assert-FunnelOffline
+            }
         } catch {
             $failure = $_
             if (Test-Path -LiteralPath $previous) {
@@ -385,12 +438,21 @@ switch ($Action) {
                     [IO.Directory]::Move($app, (Join-Path $root "app-failed-$id"))
                 }
                 [IO.Directory]::Move($previous, $app)
+                if ($publishing) {
+                    Write-DeploymentBytes $config $previousConfig
+                    if ($null -ne $previousApproval) {
+                        Write-DeploymentBytes $approval $previousApproval
+                    } elseif (Test-Path -LiteralPath $approval) {
+                        Remove-Item -LiteralPath $approval
+                    }
+                    Set-PublicDatabaseAccess ($before.dataset_provenance -eq 'synthetic')
+                }
             }
             Start-Dashboard
-            Wait-PrivateDashboard $before
-            throw "Upgrade failed. Original private application restored. $failure"
+            Wait-DashboardScope $before
+            throw "Upgrade failed. Original application and scope restored. $failure"
         }
-        Write-Output "Private dashboard upgraded. Previous application: $previous"
+        Write-Output "Dashboard upgraded. Previous application: $previous"
     }
     { $_ -in @('CreateExperiment','CreateWriter','RotateWriter','RevokeWriter','SetReaders') } {
         Initialize-ExperimentState

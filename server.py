@@ -9,6 +9,7 @@ Serves:
   /api/status            → health check
 """
 
+from http.client import HTTPConnection, HTTPException
 import math
 import os
 import sqlite3
@@ -22,7 +23,8 @@ from flask_cors import CORS
 from werkzeug.wrappers import Response as WSGIResponse
 
 from ingestion import DEFAULT_DB, latest_snapshots, register_ingestion
-from scope_store import readers
+import daily_contract as contract
+from scope_store import readers, scope_identifier
 from sync_measurements import COLUMNS, SCOPE, configuration, csv_path
 
 # ── Base directory: always the folder where server.py lives ───────
@@ -39,6 +41,12 @@ CONF_THRESHOLD = 0.70
 MAX_DIRECT_CHART_CM = 1000.0
 MODE = os.environ.get("LEMON_MODE", "demo")
 PUBLIC_READ_ONLY = os.environ.get("LEMON_PUBLIC_READ_ONLY") == "1"
+PUBLIC_RESEARCH = PUBLIC_READ_ONLY and os.environ.get("LEMON_PUBLIC_RESEARCH") == "1"
+PUBLICATION_FILE = (Path(os.environ["LEMON_PUBLICATION_FILE"])
+                    if not PUBLIC_READ_ONLY and os.environ.get("LEMON_PUBLICATION_FILE") else None)
+PUBLICATION_PATH = "/internal/published-research"
+PUBLICATION_LIMIT = 8_000_000
+CHART_COLUMNS = ("timestamp", "lemon_id", "diameter_cm", "confidence")
 PUBLIC_PATHS = frozenset({"/", "/api/data", "/api/anomalies", "/static/dashboard.js", "/static/style.css"})
 
 
@@ -53,8 +61,9 @@ if MODE not in ("demo", "remote", "direct"):
     raise ValueError("LEMON_MODE must be demo, remote or direct")
 REMOTE_SCOPE = configuration() if MODE in ("remote", "direct") else None
 DIRECT_DB = Path(os.environ.get("LEMON_INGEST_DB", DEFAULT_DB))
-if PUBLIC_READ_ONLY and (MODE != "direct" or REMOTE_SCOPE["dataset_provenance"] != "synthetic"):
-    raise ValueError("Public mode requires a direct synthetic dataset")
+if PUBLIC_READ_ONLY and (MODE != "direct" or
+                         REMOTE_SCOPE["dataset_provenance"] != ("operator_provided" if PUBLIC_RESEARCH else "synthetic")):
+    raise ValueError("Public mode requires an explicitly configured synthetic or approved research scope")
 PRIVATE_DB = (Path(os.environ["LEMON_EXPERIMENT_DB"])
               if MODE == "direct" and not PUBLIC_READ_ONLY and os.environ.get("LEMON_EXPERIMENT_DB") else None)
 if PRIVATE_DB is not None and PRIVATE_DB.resolve() == DIRECT_DB.resolve():
@@ -103,14 +112,71 @@ def selected_dataset(options=None):
 
 @app.after_request
 def protect_private_responses(response):
-    if MODE == "direct" and not PUBLIC_READ_ONLY:
+    if MODE == "direct" and (not PUBLIC_READ_ONLY or PUBLIC_RESEARCH):
         response.headers["Cache-Control"] = "private, no-store"
         response.headers["Referrer-Policy"] = "no-referrer"
     return response
 
 
 # ── Data loading ──────────────────────────────────────────────────
+@app.get(PUBLICATION_PATH)
+def published_research():
+    # This endpoint has one administrator-approved scope and accepts no visitor input.
+    if (PUBLICATION_FILE is None or PRIVATE_DB is None or request.remote_addr != "127.0.0.1"
+            or request.host != "127.0.0.1:8787" or request.query_string):
+        abort(404)
+    try:
+        with PUBLICATION_FILE.open("rb") as approval:
+            raw = approval.read(4097)
+        if len(raw) > 4096:
+            raise ValueError("Publication approval is too large")
+        scope = contract.loads(raw)
+        if scope["dataset_provenance"] != "operator_provided" or scope_identifier(scope) not in readers(
+                PRIVATE_DB, include_all=True):
+            raise ValueError("Publication scope is not registered research")
+        snapshots = latest_snapshots(PRIVATE_DB, scope)
+    except FileNotFoundError:
+        abort(404)
+    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, RecursionError):
+        abort(503, description="Published research is unavailable.")
+    rows = [[batch["date"], item["fruit_id"], item["diameter_cm"], item["model_confidence"]]
+            for batch in snapshots for item in batch["measurements"]
+            if item["model_confidence"] >= CONF_THRESHOLD]
+    if any(row[2] > MAX_DIRECT_CHART_CM for row in rows):
+        abort(503, description="Published research is unavailable.")
+    return jsonify(scope=scope, rows=rows)
+
+
+def publication_rows(scope):
+    # Fixed localhost destination, with no redirects, proxy settings, request headers or query forwarding.
+    connection = HTTPConnection("127.0.0.1", 8787, timeout=8)
+    try:
+        connection.request("GET", PUBLICATION_PATH)
+        response = connection.getresponse()
+        if response.status != 200:
+            raise ValueError("Publication unavailable")
+        body = response.read(PUBLICATION_LIMIT + 1)
+        if len(body) > PUBLICATION_LIMIT:
+            raise ValueError("Publication too large")
+        publication = contract.loads(body)
+        contract.fields(publication, {"scope", "rows"})
+        if publication["scope"] != scope or not isinstance(publication["rows"], list):
+            raise ValueError("Publication scope mismatch")
+        for day, fruit, diameter, confidence in publication["rows"]:
+            contract.day(day)
+            contract.integer(fruit)
+            contract.number(diameter, maximum=MAX_DIRECT_CHART_CM, positive=True)
+            contract.number(confidence, minimum=CONF_THRESHOLD, maximum=1)
+        return publication["rows"]
+    except (OSError, HTTPException, ValueError, TypeError, RecursionError):
+        abort(503, description="Published research is unavailable.")
+    finally:
+        connection.close()
+
+
 def load_raw(scope, database) -> tuple[pd.DataFrame, str]:
+    if PUBLIC_RESEARCH:
+        return pd.DataFrame(publication_rows(scope), columns=CHART_COLUMNS), "Published research: " + " / ".join(scope.values())
     if MODE == "direct":
         try:
             snapshots = latest_snapshots(database, scope, synthetic_only=PUBLIC_READ_ONLY)
@@ -244,7 +310,7 @@ def index():
     options = permitted_experiments()
     selected_dataset(options)
     return render_template("index.html", experiments=options, selection=request.args.get("scope", ""),
-                           default_scope=REMOTE_SCOPE)
+                           default_scope=REMOTE_SCOPE, public_research=PUBLIC_RESEARCH)
 
 
 @app.route("/api/data")

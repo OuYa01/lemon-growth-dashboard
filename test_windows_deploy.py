@@ -139,6 +139,36 @@ class DeploymentTests(unittest.TestCase):
         self.assertNotIn('LEMON_INGEST_TOKEN', env)
         self.assertNotIn('LEMON_EXPERIMENT_DB', env)
 
+    def test_public_research_runner_receives_no_database_or_private_settings(self):
+        import os
+        import sys
+        from types import SimpleNamespace
+        (self.root / 'logs').mkdir()
+        (self.root / 'config.json').write_text(
+            '{"device_id":"demo","experiment_id":"run","provenance":"operator_provided","publish_research":true}')
+        observed = []
+
+        def listener(app, **options):
+            observed.append((dict(os.environ), options))
+
+        with patch.object(run_dashboard, 'ROOT', self.root), \
+                patch.object(run_dashboard, 'read_token', side_effect=AssertionError('credential read')), \
+                patch.object(run_dashboard.logging, 'basicConfig') as log, \
+                patch.object(sys, 'path', list(sys.path)), \
+                patch.dict(sys.modules, {'server': SimpleNamespace(app=object()),
+                                         'waitress': SimpleNamespace(serve=listener)}), \
+                patch.dict(os.environ, {'LEMON_INGEST_TOKEN': 'dummy', 'LEMON_EXPERIMENT_DB': 'private',
+                                        'LEMON_PUBLICATION_FILE': 'private'}, clear=True):
+            try:
+                self.assertEqual(run_dashboard.serve(public=True), 1)
+            finally:
+                log.call_args_list[0].kwargs['handlers'][0].close()
+        env, options = observed[0]
+        self.assertEqual(options['listen'], '127.0.0.1:8788')
+        self.assertEqual(env['LEMON_PUBLIC_RESEARCH'], '1')
+        for key in ('LEMON_INGEST_TOKEN', 'LEMON_EXPERIMENT_DB', 'LEMON_INGEST_DB', 'LEMON_PUBLICATION_FILE'):
+            self.assertNotIn(key, env)
+
     def test_public_install_preflight_uses_readonly_uri_with_windows_path_characters(self):
         import subprocess
         import sys

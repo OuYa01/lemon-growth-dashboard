@@ -190,14 +190,19 @@ def serve(*, public=False):
             if key.startswith('LEMON_'):
                 del os.environ[key]
         database = (ROOT.parent / 'LemonDashboard' if public else ROOT) / 'state' / 'ingestion.sqlite3'
-        if public and scope['provenance'] != 'synthetic':
-            raise ValueError('Public deployment requires synthetic provenance')
-        os.environ.update(LEMON_MODE='direct', LEMON_INGEST_DB=str(database),
-                          LEMON_DEVICE_ID=scope['device_id'], LEMON_EXPERIMENT_ID=scope['experiment_id'],
-                          LEMON_DATA_PROVENANCE=scope['provenance'])
+        public_research = public and scope.get('publish_research') is True
+        if public and scope['provenance'] != ('operator_provided' if public_research else 'synthetic'):
+            raise ValueError('Invalid public publication configuration')
+        os.environ.update(LEMON_MODE='direct', LEMON_DEVICE_ID=scope['device_id'],
+                          LEMON_EXPERIMENT_ID=scope['experiment_id'], LEMON_DATA_PROVENANCE=scope['provenance'])
+        if not public_research:
+            os.environ['LEMON_INGEST_DB'] = str(database)
         if public:
             os.environ['LEMON_PUBLIC_READ_ONLY'] = '1'
+            if public_research:
+                os.environ['LEMON_PUBLIC_RESEARCH'] = '1'
         else:
+            os.environ['LEMON_PUBLICATION_FILE'] = str(ROOT / 'published-research.json')
             os.environ['LEMON_EXPERIMENT_DB'] = str(ROOT / 'experiment-state' / 'experiments.sqlite3')
             os.environ.update(LEMON_INGEST_AUTH='tailnet',
                               LEMON_INGEST_DEVICE_ID=scope['device_id'],
@@ -207,7 +212,8 @@ def serve(*, public=False):
         from server import app
         from waitress import serve as waitress_serve
         logging.info('Starting dashboard on 127.0.0.1:%d', port)
-        waitress_serve(app, listen=f'127.0.0.1:{port}', max_request_body_size=1024 if public else 1_000_000,
+        # Let the public route gate return 404 for normal v3 POSTs before Flask dispatch.
+        waitress_serve(app, listen=f'127.0.0.1:{port}', max_request_body_size=1_000_000,
                        expose_tracebacks=False)
         logging.error('Waitress returned unexpectedly')
     except Exception as exc:
