@@ -117,3 +117,5 @@ See [Public synthetic dashboard](PUBLIC.md) for the separate port 8788 task and 
 See [Drive migration and recovery](MIGRATION.md) for moving both tasks and data to a separate NTFS deployment root.
 
 See [Private experiment scopes](EXPERIMENTS.md) for the private-only upgrade, separate writers and recovery.
+
+See [Automatic database backups](BACKUPS.md) for the independent 23:00 backup task.

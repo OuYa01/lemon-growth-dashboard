@@ -30,7 +30,7 @@ Assert-Equal (Test-LemonPublicMapping $foreground) $true
 Assert-Equal (Test-LemonPublicMapping $service) $true
 Assert-Equal (Test-LemonPublicMapping @{}) $false
 
-foreach ($file in @('Manage-LemonDashboard.ps1','Move-LemonDashboard.ps1')) {
+foreach ($file in @('Manage-LemonBackups.ps1','Manage-LemonDashboard.ps1','Move-LemonDashboard.ps1')) {
     $tokens = $null; $errors = $null
     $parsed = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot $file), [ref]$tokens, [ref]$errors)
     if ($errors.Count) { throw ($errors | Out-String) }
