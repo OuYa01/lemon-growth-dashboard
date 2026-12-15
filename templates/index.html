@@ -2,227 +2,206 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>LemonWatch · Precision Growth Intelligence</title>
-  <link href="https://fonts.googleapis.com/css2?family=DM+Serif+Display:ital@0;1&family=DM+Mono:wght@300;400;500&family=Instrument+Sans:wght@300;400;500;600&display=swap" rel="stylesheet">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Citrus Growth Monitor | El Guerdane</title>
   <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/dashboard.js" defer></script>
 </head>
-<body{% if public_research %} data-public-research="true"{% endif %}>
-
-<!-- ── Loading screen ─────────────────────────────────────── -->
-<div id="loading-screen">
-  <div class="loading-logo">Station <span>El Guerdane</span></div>
-  <div class="loading-bar-track"><div class="loading-bar" id="loading-bar"></div></div>
-  <div class="loading-status" id="loading-status">Connecting to server…</div>
-</div>
-
-<div class="page">
-
-  <!-- ── Header ─────────────────────────────────────────── -->
-  <header class="header">
-    <div class="logo-group">
-      <div class="logo-eyebrow">Agricultural Research Field Station</div>
-      <div class="logo-title">Station <span>El Guerdane</span></div>
-      <div class="logo-sub">Orange Tree Growth Monitoring · Image-Based Analysis · Continuous Data Capture</div>
-    </div>
-    <div class="header-meta">
-      <div class="status-pill" id="status-pill">
-        <div class="status-dot"></div>
-        <span id="status-text">Live</span>
+<body>
+  <a class="skip" href="#overview">Skip to dashboard</a>
+  <header class="topbar">
+    <div class="shell topbar-inner">
+      <a class="brand" href="#overview">
+        <span class="brand-mark" aria-hidden="true"><i></i></span>
+        <span><strong>Citrus Growth Monitor</strong><small>El Guerdane Research Station</small></span>
+      </a>
+      <nav aria-label="Dashboard sections">
+        <a href="#overview">Overview</a>
+        <a href="#growth">Growth</a>
+        <a href="#history">History</a>
+      </nav>
+      <div class="top-actions">
+        <span id="connection" class="badge connection" role="status">Connecting</span>
+        <button id="refresh" class="button" type="button">Refresh</button>
       </div>
-      <div class="data-source-badge">Source: <strong id="data-source">—</strong></div>
-      <div class="header-date" id="current-date"></div>
     </div>
   </header>
 
-  {% if experiments %}
-  <form class="controls-bar" method="get" action="/">
-    <label for="experiment-scope">Experiment</label>
-    <select name="scope" id="experiment-scope">
-      <option value="">{{ default_scope.device_id }} / {{ default_scope.experiment_id }} / {{ default_scope.dataset_provenance }}</option>
-      {% for key, scope in experiments.items() %}
-      <option value="{{ key }}" {% if key == selection %}selected{% endif %}>{{ scope.device_id }} / {{ scope.experiment_id }} / {{ scope.dataset_provenance }}</option>
-      {% endfor %}
-    </select>
-    <button class="refresh-btn" type="submit">View</button>
-  </form>
-  {% endif %}
-
-  <!-- ── Banners ────────────────────────────────────────── -->
-  <div id="error-banner"></div>
-  <div id="mock-banner">
-    Demonstration dataset
-  </div>
-
-  {% if public_research %}
-  <p>Laboratory research measurements</p>
-  {% endif %}
-  <div id="measurement-panels">
-  <!-- ── KPI strip ──────────────────────────────────────── -->
-  <div class="kpi-strip">
-    <div class="kpi-card">
-      <div class="kpi-label">Lemons Tracked on Latest Measurement Day</div>
-      <div class="kpi-value" id="kpi-count">—</div>
-      <div class="kpi-delta" id="kpi-count-d"></div>
-
-    </div>
-    <div class="kpi-card">
-      <div class="kpi-label">Median Diameter</div>
-      <div class="kpi-value" id="kpi-diam">—<span class="unit">cm</span></div>
-      <div class="kpi-delta" id="kpi-diam-d"></div>
-
-    </div>
-    <div class="kpi-card">
-      <div class="kpi-label">Days Monitored</div>
-      <div class="kpi-value" id="kpi-days">—</div>
-      <div class="kpi-delta" id="kpi-days-d"></div>
-
-    </div>
-    <div class="kpi-card">
-      <div class="kpi-label">Avg Confidence</div>
-      <div class="kpi-value" id="kpi-conf">—<span class="unit">%</span></div>
-      <div class="kpi-delta" id="kpi-conf-d"></div>
-
-    </div>
-  </div>
-
-  <!-- ── Time filter controls ──────────────────────────── -->
-  <div class="time-controls-card">
-    <div id="time-controls"><!-- built by JS --></div>
-  </div>
-
-  <!-- ── Row 1: fleet trend + distribution ──────────────── -->
-  <div class="section-label">Growth Trends</div>
-  <div class="chart-grid wide">
-
-    <div class="chart-card">
-      <div class="chart-header">
-        <div>
-          <div class="chart-title">Median Diameter Over Time</div>
-          <div class="chart-subtitle">Fleet-wide · Daily aggregation · IQR band</div>
-        </div>
-        <div class="chart-badge">Chart 1</div>
-      </div>
-      <svg id="chart1" width="100%" height="240"></svg>
-      <div class="legend" id="legend1"></div>
-    </div>
-
-    <div class="chart-card">
-      <div class="chart-header">
-        <div>
-          <div class="chart-title">Diameter Distribution</div>
-          <div class="chart-subtitle" id="dist-label">Latest day · All lemons</div>
-        </div>
-        <div class="chart-badge mint">Chart 3</div>
-      </div>
-      <svg id="chart3" width="100%" height="240"></svg>
-    </div>
-
-  </div>
-
-  <!-- ── Row 2: individual + detections ─────────────────── -->
-  <div class="section-label">Individual Tracking &amp; Detection</div>
-
-  <div class="controls-bar">
-    <div class="control-group">
-      <div class="control-label">Lemon ID</div>
-      <select id="lemon-select"></select>
-    </div>
-  </div>
-
-  <div class="chart-grid">
-
-    <div class="chart-card">
-      <div class="chart-header">
-        <div>
-          <div class="chart-title">Individual Growth Curve</div>
-          <div class="chart-subtitle" id="ind-sub">Select a lemon ID above</div>
-        </div>
-        <div class="chart-badge gold">Chart 2</div>
-      </div>
-      <svg id="chart2" width="100%" height="240"></svg>
-    </div>
-
-    <div class="chart-card">
-      <div class="chart-header">
-        <div>
-          <div class="chart-title">Detections Per Day</div>
-          <div class="chart-subtitle">Unique lemon IDs · Confidence ≥ 0.70</div>
-        </div>
-        <div class="chart-badge gold">Chart 4</div>
-      </div>
-      <svg id="chart4" width="100%" height="240"></svg>
-    </div>
-
-  </div>
-
-  <!-- ── Comparison chart ──────────────────────────────── -->
-  <div class="section-label">Lemon Comparison</div>
-
-  <div class="chart-card" style="margin-bottom:1.5rem">
-    <div class="chart-header">
+  <main class="shell" id="overview">
+    <section class="hero" aria-labelledby="page-title">
       <div>
-        <div class="chart-title">Multi-Lemon Growth Overlay</div>
-        <div class="chart-subtitle">Select lemons to compare growth curves side by side</div>
+        <span class="eyebrow">El Guerdane · Citrus research</span>
+        <h1 id="page-title">Fruit growth dashboard</h1>
+        {% if public_research %}
+        <p id="dataset-description">Laboratory research measurements</p>
+        {% else %}
+        <p id="dataset-description">Daily fruit measurements from the selected dataset</p>
+        {% endif %}
+        <div class="dataset-line">
+          <span id="dataset-label" class="badge dataset" hidden></span>
+          <span id="scope-label"></span>
+        </div>
       </div>
-      <div class="chart-badge mint">Chart 5</div>
+      <dl class="freshness">
+        <div><dt>Last measurement</dt><dd id="latest-date">—</dd><dd id="data-age" class="secondary">Awaiting data</dd></div>
+        <div><dt>Last successful check</dt><dd id="last-check">—</dd></div>
+      </dl>
+    </section>
+
+    {% if experiments %}
+    <form class="card scope-form" method="get" action="/">
+      <label for="experiment-scope">Experiment</label>
+      <select name="scope" id="experiment-scope">
+        <option value="">{{ default_scope.experiment_id }} · {{ default_scope.device_id }} · {{ default_scope.dataset_provenance }}</option>
+        {% for key, scope in experiments.items() %}
+        <option value="{{ key }}" {% if key == selection %}selected{% endif %}>{{ scope.experiment_id }} · {{ scope.device_id }} · {{ scope.dataset_provenance }}</option>
+        {% endfor %}
+      </select>
+      <button class="button" type="submit">View experiment</button>
+    </form>
+    {% endif %}
+
+    <div id="feedback" class="card feedback" role="status">Loading measurements…</div>
+
+    <div id="dashboard-content" hidden>
+      <section class="stats" aria-label="Overview statistics">
+        <article class="card stat"><h2>Fruits detected</h2><p id="stat-count">—</p><small>Latest day in range</small></article>
+        <article class="card stat"><h2>Median diameter</h2><p id="stat-diameter">—</p><small>Latest day in range</small></article>
+        <article class="card stat"><h2>Days measured</h2><p id="stat-days">—</p><small>In selected range</small></article>
+        <article class="card stat"><h2>Fruit-day records</h2><p id="stat-records">—</p><small>In selected range</small></article>
+      </section>
+
+      <section class="card range-card" aria-labelledby="range-title">
+        <div>
+          <h2 id="range-title">Date range</h2>
+          <div class="segments" id="date-presets" role="group" aria-label="Date presets">
+            <button class="button" type="button" data-days="14" aria-pressed="false">14 days</button>
+            <button class="button" type="button" data-days="30" aria-pressed="false">30 days</button>
+            <button class="button" type="button" data-days="all" aria-pressed="true">All dates</button>
+          </div>
+        </div>
+        <form id="date-form" class="date-form">
+          <label>From<input id="date-from" type="date" required></label>
+          <label>To<input id="date-to" type="date" required></label>
+          <button class="button primary" type="submit">Apply dates</button>
+          <p id="date-error" class="field-error" aria-live="polite" hidden></p>
+        </form>
+      </section>
+
+      <section id="growth" class="section" aria-labelledby="growth-title">
+        <div class="section-heading"><h2 id="growth-title">Growth trends</h2><p>Daily summaries · Gaps indicate days without measurements</p></div>
+        <div class="chart-grid">
+          <article class="card chart" id="trend-card" data-chart="trend">
+            <div class="chart-header">
+              <div><h3>Growth over time</h3><p id="trend-description">Fleet median and middle 50% of diameters</p></div>
+              <div class="chart-actions">
+                <button class="button" type="button" data-expand>Expand</button>
+                <button class="button" type="button" data-png>Save PNG</button>
+              </div>
+            </div>
+            <div class="chart-options">
+              <label class="field">Metric
+                <select id="trend-metric"><option value="diameter">Diameter</option><option value="count">Fruits detected</option></select>
+              </label>
+              <div class="legend" id="trend-legend" aria-label="Growth chart series">
+                <button class="legend-button" type="button" id="toggle-median" aria-pressed="true"><i></i> Median</button>
+                <button class="legend-button" type="button" id="toggle-spread" aria-pressed="true"><i class="spread"></i> Middle 50%</button>
+              </div>
+            </div>
+            <div class="plot" tabindex="0" aria-label="Growth chart. Use arrow keys for observations." data-plot>
+              <svg aria-hidden="true"></svg><div class="chart-tip" role="status" hidden></div>
+            </div>
+            <div class="chart-tools" role="group" aria-label="Growth chart zoom and pan">
+              <button class="button icon-button" type="button" data-zoom="in" aria-label="Zoom in">+</button>
+              <button class="button icon-button" type="button" data-zoom="out" aria-label="Zoom out">−</button>
+              <button class="button icon-button" type="button" data-zoom="left" aria-label="Pan left">←</button>
+              <button class="button icon-button" type="button" data-zoom="right" aria-label="Pan right">→</button>
+              <button class="button" type="button" data-zoom="reset">Reset</button>
+            </div>
+          </article>
+
+          <article class="card chart" id="distribution-card" data-chart="distribution">
+            <div class="chart-header">
+              <div><h3>Diameter distribution</h3><p id="distribution-date">Latest measured day in range</p></div>
+              <div class="chart-actions">
+                <button class="button" type="button" data-expand>Expand</button>
+                <button class="button" type="button" data-png>Save PNG</button>
+              </div>
+            </div>
+            <div class="plot" tabindex="0" aria-label="Distribution chart. Use arrow keys for bins." data-plot>
+              <svg aria-hidden="true"></svg><div class="chart-tip" role="status" hidden></div>
+            </div>
+            <p class="chart-note" id="distribution-note"></p>
+          </article>
+        </div>
+      </section>
+
+      <section class="section" aria-labelledby="fruit-title">
+        <div class="section-heading"><h2 id="fruit-title">Individual fruit analysis</h2></div>
+        <article class="card chart" id="fruit-card" data-chart="fruit">
+          <div class="chart-header">
+            <div><h3>Growth by fruit</h3><p>Compare up to six fruits in the selected date range</p></div>
+            <div class="chart-actions">
+              <button class="button" type="button" data-expand>Expand</button>
+              <button class="button" type="button" data-png>Save PNG</button>
+            </div>
+          </div>
+          <div class="fruit-options">
+            <label class="field">Fruit<select id="fruit-select"></select></label>
+            <button class="button" id="compare-fruit" type="button">Add to comparison</button>
+            <div class="legend" id="fruit-legend" aria-label="Selected fruit series"></div>
+          </div>
+          <div class="plot" tabindex="0" aria-label="Individual growth chart. Use arrow keys for observations." data-plot>
+            <svg aria-hidden="true"></svg><div class="chart-tip" role="status" hidden></div>
+          </div>
+          <div class="chart-tools" role="group" aria-label="Fruit chart zoom and pan">
+            <button class="button icon-button" type="button" data-zoom="in" aria-label="Zoom in">+</button>
+            <button class="button icon-button" type="button" data-zoom="out" aria-label="Zoom out">−</button>
+            <button class="button icon-button" type="button" data-zoom="left" aria-label="Pan left">←</button>
+            <button class="button icon-button" type="button" data-zoom="right" aria-label="Pan right">→</button>
+            <button class="button" type="button" data-zoom="reset">Reset</button>
+          </div>
+        </article>
+      </section>
+
+      <section id="history" class="section" aria-labelledby="history-title">
+        <div class="section-heading"><h2 id="history-title">Measurement history</h2><p>One daily diameter summary per observed fruit</p></div>
+        <article class="card history">
+          <div class="history-header">
+            <h3>Daily records</h3>
+            <button class="button primary" id="export-csv" type="button">Export CSV</button>
+          </div>
+          <div class="table-scroll" role="region" aria-label="Measurement history table" tabindex="0">
+            <table>
+              <caption class="sr-only">Daily fruit diameter summaries in the selected date range</caption>
+              <thead><tr><th scope="col">Date</th><th scope="col">Fruit</th><th scope="col">Diameter (cm)</th></tr></thead>
+              <tbody id="history-rows"></tbody>
+            </table>
+          </div>
+          <div class="pagination">
+            <span id="page-status" aria-live="polite"></span>
+            <div><button class="button" id="previous-page" type="button">Previous</button>
+            <button class="button" id="next-page" type="button">Next</button></div>
+          </div>
+        </article>
+        <details class="card anomalies" id="anomaly-panel">
+          <summary>Diameter anomalies <span id="anomaly-count" class="badge dataset"></span></summary>
+          <p>Changes of at least 1.5 cm since the previous observed day. Review these before interpreting them as growth.</p>
+          <ul id="anomaly-list"></ul>
+        </details>
+      </section>
     </div>
-    <div class="cmp-select-row">
-      <span class="tc-label">Select lemons</span>
-      <div id="cmp-select-wrap" class="cmp-select-wrap"><!-- built by JS --></div>
-    </div>
-    <svg id="chart5" width="100%" height="260"></svg>
-    <div class="legend" id="legend5"></div>
-  </div>
 
-  <!-- ── Anomaly detection panel ───────────────────────── -->
-  <div class="section-label">
-    Anomaly Detection
-    <span class="anomaly-badge" id="anomaly-count">0</span>
-  </div>
+    <footer class="footer">
+      <span>El Guerdane Research Station</span>
+      <span>Diameter in cm · Measurements below 70% confidence excluded</span>
+    </footer>
+  </main>
 
-  <div class="chart-card anomaly-card" style="margin-bottom:1.5rem">
-    <div class="chart-header">
-      <div>
-        <div class="chart-title">Detected Diameter Anomalies</div>
-        <div class="chart-subtitle">Sudden drops or spikes ≥ 1.5 cm vs previous measured day — possible detection errors or real events</div>
-      </div>
-      <div class="chart-badge" style="background:rgba(224,82,82,0.1);color:#E05252;border-color:rgba(224,82,82,0.2)">Auto</div>
-    </div>
-    <div id="anomaly-list" class="anomaly-list"><!-- built by JS --></div>
-  </div>
-
-  </div>
-
-  <!-- ── Footer ─────────────────────────────────────────── -->
-  <footer class="footer">
-    <div class="footer-note">
-      Confidence < 0.70 excluded · Diameters in cm · Daily median aggregation
-    </div>
-  
-    <div class="footer-note">
-      <span id="source-detail">Daily measurements</span>
-    </div>
-  
-    <div class="footer-note">
-      Station El Guerdane · Citrus Field Plot · Experimental system
-    </div>
-  
-    <button class="refresh-btn" onclick="fetchAndRender()">↻ Refresh Data</button>
-    <button class="refresh-btn download-btn" onclick="downloadCSV()">⬇ Export CSV</button>
-  
-    <div class="footer-brand">
-      Station El Guerdane Dashboard · By OuYa01
-    </div>
-  </footer>
-
-</div>
-
-<!-- Tooltip -->
-<div id="tooltip"></div>
-
-<!-- JS loaded at end of body so DOM is ready -->
-<script src="/static/dashboard.js"></script>
-
+  <dialog id="chart-dialog" aria-labelledby="expanded-title">
+    <div class="dialog-top"><h2 id="expanded-title">Expanded chart</h2><button class="button" type="button" id="close-chart">Close</button></div>
+    <div id="expanded-chart"></div>
+  </dialog>
+  <p id="action-status" class="sr-only" role="status"></p>
 </body>
 </html>
