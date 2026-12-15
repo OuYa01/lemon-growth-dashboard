@@ -2,7 +2,6 @@
 
 const $ = id => document.getElementById(id);
 const dayMs = 86_400_000;
-const pageSize = 12;
 const colors = ['#28634a', '#a45627', '#345f83', '#7b527d', '#778031', '#93545d'];
 const axis = '#4d6255';
 const grid = '#dfe8df';
@@ -14,6 +13,8 @@ const state = {
   data: null, anomalies: null, loading: false, preset: 'all', range: null,
   fruit: null, comparison: [], hiddenFruits: new Set(), page: 0, history: [],
   median: true, spread: true, metric: 'diameter',
+  historyFruit: '', historySort: 'newest', pageSize: 12, recordConfidence: new Map(),
+  zero: { trend: false, fruit: false },
   zoom: { trend: initialZoom(), fruit: initialZoom() },
 };
 const charts = {};
@@ -23,6 +24,9 @@ const isoDay = value => new Date(value).toISOString().slice(0, 10);
 const displayDay = date => fmtDay.format(time(date));
 const number = value => value.toLocaleString('en-GB');
 const cm = value => value.toFixed(2);
+const changeInCm = (value, digits) => (value > 0 ? '+' : '') + value.toFixed(digits);
+const percent = value => Number.isFinite(value) && value >= 0 && value <= 1 ? (value * 100).toFixed(1) + '%' : '—';
+const recordKey = (date, id) => date + '/' + id;
 
 function scopeURL(path) {
   const query = new URLSearchParams(location.search);
@@ -99,7 +103,7 @@ async function refresh() {
       data._meta.scope, data.summary, data._meta.demo, anomalies]);
     state.data = data;
     state.anomalies = anomalies;
-    $('connection').textContent = 'Up to date';
+    $('connection').textContent = 'Server online';
     $('connection').classList.remove('warning');
     $('last-check').textContent = fmtTime.format(new Date());
     renderSource();
@@ -111,6 +115,7 @@ async function refresh() {
     }
     feedback('');
     if (changed) {
+      state.recordConfidence.clear();
       const datesChanged = !before || before.fleet_daily[0]?.date !== data.fleet_daily[0]?.date ||
         before.fleet_daily.at(-1)?.date !== data.fleet_daily.at(-1)?.date;
       if (!state.range || (datesChanged && state.preset)) updateRange();
@@ -123,8 +128,13 @@ async function refresh() {
       if (!before || JSON.stringify(before.lemon_ids) !== JSON.stringify(data.lemon_ids)) updateFruits();
       render();
     }
+    if (data._meta.scope && !document.body.hasAttribute('data-public-research')) {
+      const confidence = await loadRecordConfidence(data._meta.scope);
+      if (confidence) state.recordConfidence = confidence;
+      renderHistory();
+    }
   } catch (_) {
-    $('connection').textContent = 'Connection unavailable';
+    $('connection').textContent = 'Server unavailable';
     $('connection').classList.add('warning');
     feedback(state.data?.fleet_daily.length
       ? 'Refresh failed. The dashboard is showing the last successfully loaded measurements.'
@@ -132,6 +142,31 @@ async function refresh() {
   } finally {
     state.loading = false;
     $('refresh').disabled = false;
+  }
+}
+
+async function loadRecordConfidence(scope) {
+  try {
+    const response = await fetch(scopeURL('/api/download'), { cache: 'no-store', signal: AbortSignal.timeout(4_000) });
+    if (!response.ok) return null;
+    const [header, ...lines] = (await response.text()).trim().split(/\r?\n/);
+    const fields = header.split(',');
+    const scopeFields = ['device_id', 'experiment_id', 'dataset_provenance'];
+    const [date, id, diameter, confidence, ...scopeColumns] =
+      ['date', 'lemon_id', 'diameter_cm', 'confidence', ...scopeFields].map(name => fields.indexOf(name));
+    if ([date, id, diameter, confidence, ...scopeColumns].includes(-1)) return null;
+    const records = new Map();
+    for (const line of lines) {
+      // The scoped export contains scalar identifiers, dates and numbers.
+      const values = line.split(',');
+      if (values.length !== fields.length || !scopeFields.every((name, i) => scope[name] === values[scopeColumns[i]])) continue;
+      const key = recordKey(values[date], values[id]);
+      const value = values[confidence] === '' ? NaN : Number(values[confidence]);
+      records.set(key, records.has(key) ? null : { confidence: value, diameter: Number(values[diameter]) });
+    }
+    return records;
+  } catch (_) {
+    return null;
   }
 }
 
@@ -146,6 +181,10 @@ function updateFruits() {
   const select = $('fruit-select');
   select.replaceChildren(...ids.map(id => new Option('Fruit ' + id, id)));
   if (state.fruit) select.value = state.fruit;
+  if (!ids.includes(state.historyFruit)) state.historyFruit = '';
+  const history = $('history-fruit');
+  history.replaceChildren(new Option('All fruits', ''), ...ids.map(id => new Option('Fruit ' + id, id)));
+  history.value = state.historyFruit;
   renderFruitLegend();
 }
 
@@ -186,24 +225,50 @@ function renderFruitLegend() {
   }));
 }
 
+function renderFruitStats() {
+  const rows = fruitRows(state.fruit);
+  const first = rows[0], latest = rows.at(-1);
+  const elapsed = first ? (time(latest.date) - time(first.date)) / dayMs : 0;
+  const delta = elapsed > 0 ? latest.median - first.median : null;
+  $('fruit-initial').textContent = first ? cm(first.median) + ' cm' : '—';
+  $('fruit-latest').textContent = latest ? cm(latest.median) + ' cm' : '—';
+  $('fruit-change').textContent = delta === null ? '—' : changeInCm(delta, 2) + ' cm';
+  $('fruit-days').textContent = number(rows.length);
+  $('fruit-rate').textContent = delta === null ? '—' : changeInCm(delta / elapsed, 3) + ' cm/day';
+}
+
 function renderHistory() {
-  const pages = Math.max(1, Math.ceil(state.history.length / pageSize));
+  const selection = state.history.filter(row => !state.historyFruit || row.id === state.historyFruit);
+  const sort = {
+    oldest: (a, b) => a.date.localeCompare(b.date),
+    largest: (a, b) => b.median - a.median,
+    smallest: (a, b) => a.median - b.median,
+    fruit: (a, b) => Number(a.id) - Number(b.id),
+  }[state.historySort];
+  if (sort) selection.sort(sort);
+  const pages = Math.max(1, Math.ceil(selection.length / state.pageSize));
   state.page = Math.min(state.page, pages - 1);
-  const start = state.page * pageSize;
-  const slice = state.history.slice(start, start + pageSize);
+  const start = state.page * state.pageSize;
+  const slice = selection.slice(start, start + state.pageSize);
   const tbody = $('history-rows');
   tbody.replaceChildren();
   if (!slice.length) {
     const cell = tbody.insertRow().insertCell();
-    cell.colSpan = 3;
-    cell.textContent = 'No measurements in this date range.';
+    cell.colSpan = 5;
+    cell.textContent = 'No measurements match these filters.';
   }
   for (const row of slice) {
     const tr = tbody.insertRow();
-    for (const value of [displayDay(row.date), 'Fruit ' + row.id, cm(row.median)]) tr.insertCell().textContent = value;
+    const detail = state.recordConfidence.get(recordKey(row.date, row.id));
+    const confidence = row.model_confidence ?? row.confidence ??
+      (detail?.diameter === row.median ? detail.confidence : null);
+    const count = row.valid_session_count ?? row.observation_count;
+    const values = [displayDay(row.date), 'Fruit ' + row.id, cm(row.median), percent(confidence),
+      Number.isSafeInteger(count) && count > 0 ? number(count) : '—'];
+    for (const value of values) tr.insertCell().textContent = value;
   }
   $('page-status').textContent = slice.length
-    ? number(start + 1) + '–' + number(start + slice.length) + ' of ' + number(state.history.length)
+    ? number(start + 1) + '–' + number(start + slice.length) + ' of ' + number(selection.length)
     : '0 records';
   $('previous-page').disabled = state.page === 0;
   $('next-page').disabled = state.page >= pages - 1;
@@ -234,6 +299,8 @@ function render() {
   $('stat-diameter').textContent = latest ? cm(latest.median) + ' cm' : '—';
   $('stat-days').textContent = number(selected.length);
   $('stat-records').textContent = number(state.history.length);
+  $('stat-confidence').textContent = percent(state.data.summary.avg_confidence);
+  renderFruitStats();
   $('distribution-date').textContent = latest ? displayDay(latest.date) : 'No measured day in range';
   renderHistory();
   renderAnomalies();
@@ -260,17 +327,21 @@ function scale(min, max, start, end) {
   return value => start + (value - min) / (max - min) * (end - start);
 }
 
-function radiusScale(values, integer = false) {
-  const lo = Math.min(...values), hi = Math.max(...values);
+function radiusScale(values, integer = false, zeroBased = false) {
+  let lo = Infinity, hi = -Infinity;
+  for (const value of values) {
+    lo = Math.min(lo, value);
+    hi = Math.max(hi, value);
+  }
   if (integer) {
     const step = Math.max(1, Math.ceil(hi / 4));
     return { lo: 0, hi: 4 * step, step };
   }
-  const spread = Math.max(.15, hi - lo);
+  const spread = Math.max(.15, zeroBased ? hi : hi - lo);
   const approx = spread / 4;
   const base = Math.pow(10, Math.floor(Math.log10(approx)));
   const step = [1, 2, 2.5, 5, 10].map(value => value * base).find(value => value >= approx);
-  const bottom = Math.max(0, Math.floor(lo / step - .2) * step);
+  const bottom = zeroBased ? 0 : Math.max(0, Math.floor(lo / step - .2) * step);
   const top = Math.max(bottom + step * 2, Math.ceil(hi / step + .15) * step);
   return { lo: bottom, hi: top, step };
 }
@@ -284,8 +355,10 @@ function setupChart(chart) {
   svg(svgRoot, 'rect', { width, height, fill: '#fff' });
   chart.points = [];
   chart.cursor = null;
+  chart.active = null;
   chart.tip.hidden = true;
-  return { width, height, left: 51, right: width - 17, top: 17, bottom: height - 44 };
+  chart.bounds = { width, height, left: 51, right: width - 17, top: 17, bottom: height - 44 };
+  return chart.bounds;
 }
 
 function chartEmpty(chart, bounds, message) {
@@ -349,10 +422,15 @@ function timeline(chart, bounds, selected, series, { band = false, count = false
   const x = scale(domain.lo, domain.hi, bounds.left, bounds.right);
   const inside = row => time(row.date) >= domain.lo && time(row.date) <= domain.hi;
   const drawn = series.flatMap(item => item.rows);
-  const values = drawn.map(row => row.median);
-  if (band) values.push(...selected.flatMap(row => [row.q25, row.q75]));
-  if (!values.length) return chartEmpty(chart, bounds, 'Select a series to view observations');
-  const y = levels(chart, bounds, radiusScale(values, count), count ? 'Fruits detected' : 'Diameter (cm)', count ? 0 : 1);
+  if (!drawn.length && !band) return chartEmpty(chart, bounds, 'No observations in the selected series');
+  const values = drawn.filter(inside).map(row => row.median);
+  if (band) {
+    for (const row of selected.filter(inside)) values.push(row.q25, row.q75);
+  }
+  if (!values.length) return chartEmpty(chart, bounds, 'No observations in this view');
+  const range = radiusScale(values, count, state.zero[chart.kind]);
+  const precision = range.step < .1 ? 2 : 1;
+  const y = levels(chart, bounds, range, count ? 'Fruits detected' : 'Diameter (cm)', count ? 0 : precision);
   dateTicks(chart, bounds, domain, x);
   const defs = svg(chart.svgRoot, 'defs', {});
   const clipName = 'clip-' + chart.kind;
@@ -379,7 +457,7 @@ function timeline(chart, bounds, selected, series, { band = false, count = false
     }
     for (const row of item.rows.filter(inside)) {
       const px = x(time(row.date)), py = y(row.median);
-      svg(layer, 'circle', { cx: px, cy: py, r: item.rows.length > 65 ? 2 : 3.2, fill: item.color });
+      svg(layer, 'circle', { cx: px, cy: py, r: item.rows.length > 65 ? 2.7 : 4, fill: item.color, stroke: '#fff', 'stroke-width': 1 });
       const point = byDate.get(row.date) || { x: px, y: py, title: displayDay(row.date), labels: [] };
       point.labels.push(count ? number(row.median) + ' fruits detected' : item.label + ' ' + cm(row.median) + ' cm');
       byDate.set(row.date, point);
@@ -441,6 +519,7 @@ function draw(kind) {
   } else {
     const count = state.metric === 'count';
     $('trend-legend').hidden = count;
+    $('trend-axis').hidden = count;
     $('trend-description').textContent = count ? 'Unique fruits on each observed day'
       : 'Fleet median and middle 50% of diameters';
     const rows = count ? selected.map(row => ({ date: row.date, median: row.count })) : selected;
@@ -480,11 +559,24 @@ function showObservation(chart, index) {
   const point = chart.points[index];
   if (!point) return;
   chart.active = index;
-  chart.tip.textContent = point.title + ' · ' + point.labels.join(' · ');
+  const title = document.createElement('strong');
+  title.textContent = point.title;
+  const labels = point.labels.map(value => {
+    const row = document.createElement('span');
+    row.textContent = value;
+    return row;
+  });
+  chart.tip.replaceChildren(title, ...labels);
+  const { width, left, right, top, bottom } = chart.bounds;
+  chart.tip.style.left = point.x > width / 2 ? '9px' : 'auto';
+  chart.tip.style.right = point.x > width / 2 ? 'auto' : '9px';
   chart.tip.hidden = false;
   chart.cursor?.remove();
-  chart.cursor = svg(chart.svgRoot, 'circle', { cx: point.x, cy: point.y, r: 5.5, fill: 'none',
-    stroke: '#ad602b', 'stroke-width': 2, 'data-cursor': '' });
+  chart.cursor = svg(chart.svgRoot, 'g', { 'data-cursor': '', 'pointer-events': 'none' });
+  const dash = { 'stroke-dasharray': '4 4' };
+  line(chart.cursor, point.x, top, point.x, bottom, '#617c6a', dash);
+  line(chart.cursor, left, point.y, right, point.y, '#617c6a', dash);
+  svg(chart.cursor, 'circle', { cx: point.x, cy: point.y, r: 6, fill: 'none', stroke: '#ad602b', 'stroke-width': 2 });
 }
 
 function hideObservation(chart) {
@@ -622,6 +714,19 @@ $('refresh').addEventListener('click', refresh);
 $('export-csv').addEventListener('click', exportCSV);
 $('previous-page').addEventListener('click', () => { state.page--; renderHistory(); });
 $('next-page').addEventListener('click', () => { state.page++; renderHistory(); });
+for (const [id, key] of [['history-fruit', 'historyFruit'], ['history-sort', 'historySort'], ['history-page-size', 'pageSize']]) {
+  $(id).addEventListener('change', event => {
+    state[key] = key === 'pageSize' ? Number(event.target.value) : event.target.value;
+    state.page = 0;
+    renderHistory();
+  });
+}
+for (const kind of ['trend', 'fruit']) {
+  $(kind + '-zero').addEventListener('change', event => {
+    state.zero[kind] = event.target.checked;
+    draw(kind);
+  });
+}
 $('close-chart').addEventListener('click', () => $('chart-dialog').close());
 $('chart-dialog').addEventListener('close', () => {
   if (!expanded) return;
@@ -646,7 +751,12 @@ $('date-form').addEventListener('submit', event => {
   state.range = { start, end };
   applyRange(null);
 });
-$('fruit-select').addEventListener('change', event => { state.fruit = event.target.value; renderFruitLegend(); draw('fruit'); });
+$('fruit-select').addEventListener('change', event => {
+  state.fruit = event.target.value;
+  renderFruitLegend();
+  renderFruitStats();
+  draw('fruit');
+});
 $('compare-fruit').addEventListener('click', () => {
   state.comparison.push(state.fruit);
   state.hiddenFruits.delete(state.fruit);

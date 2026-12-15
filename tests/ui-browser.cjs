@@ -33,7 +33,7 @@ function fixture(days, fruits) {
   }
   const measurements = Object.values(lemon_daily).reduce((sum, rows) => sum + rows.length, 0);
   return { fleet_daily, lemon_daily, latest_dist, lemon_ids: Object.keys(lemon_daily).map(Number),
-    summary: { measurements, latest_date: fleet_daily.at(-1)?.date || null },
+    summary: { measurements, avg_confidence: measurements ? .86 : null, latest_date: fleet_daily.at(-1)?.date || null },
     _meta: { demo: true, scope: { device_id: 'demo-pi', experiment_id: 'dashboard-preview', dataset_provenance: 'synthetic' } } };
 }
 
@@ -144,6 +144,14 @@ async function main() {
         const name = new URL(url, location.href).pathname;
         if (name === '/api/data') return new Response(JSON.stringify(window.fixture), { status: window.previewFailure ? 503 : 200 });
         if (name === '/api/anomalies') return new Response(JSON.stringify(window.fixtureAnomalies));
+        if (name === '/api/download') {
+          const row = window.fixture.lemon_daily[1]?.at(-1);
+          const header = 'date,lemon_id,diameter_cm,confidence,device_id,experiment_id,dataset_provenance';
+          if (!row) return new Response(header);
+          return new Response([header,
+            [row.date, 1, row.median, .91, 'demo-pi', 'dashboard-preview', 'synthetic'].join(','),
+            [row.date, 2, row.median, .99, 'demo-pi', 'other', 'synthetic'].join(',')].join('\n'));
+        }
         return fetchReal(url, options);
       };
       window.downloads = [];
@@ -158,6 +166,10 @@ async function main() {
     await call('Page.navigate', { url: base });
     await until(() => evaluate('document.querySelector("#stat-records")?.textContent !== "—" && document.querySelector("#trend-card svg circle") !== null'), 'rendered demo');
     assert.equal(await evaluate('typeof window.fixture'), 'object', 'Browser dataset fixture was not installed');
+    assert.equal(await evaluate('document.querySelector("#stat-confidence").textContent'), '86.0%');
+    await until(() => evaluate('document.querySelector("#history-rows tr td:nth-child(4)").textContent==="91.0%"'), 'scoped record confidence');
+    assert.equal(await evaluate('document.querySelector("#history-rows tr td:nth-child(5)").textContent'), '—');
+    assert.equal(await evaluate('document.querySelector("#history-rows tr:nth-child(2) td:nth-child(4)").textContent'), '—');
     await fs.mkdir(screenshots, { recursive: true });
 
     async function shot(name, full = false) {
@@ -177,9 +189,8 @@ async function main() {
       await bounded(width);
       assert.ok(await set('return [...document.querySelectorAll("button:not([hidden])")].every(n=>!n.offsetWidth || n.getBoundingClientRect().height>=44)'),
         'Touch target smaller than 44px at ' + width);
-      if (width === 390) await shot('mobile-390.png', true);
-      if (width === 1440) await shot('desktop-1440.png', true);
-      if (width === 1920) await shot('desktop-1920.png');
+      const header = await evaluate('document.querySelector(".topbar").getBoundingClientRect().height');
+      assert.ok(header <= (width < 768 ? 104 : 47), 'Header height at ' + width + ': ' + header);
     }
     assert.equal(await evaluate('document.querySelector("#dataset-label").textContent'), 'Synthetic data');
     assert.ok(await evaluate('document.querySelectorAll("#trend-card [data-series]").length > 1'), 'Missing days break the line');
@@ -188,13 +199,20 @@ async function main() {
     await click('#trend-card [data-expand]');
     await until(() => evaluate('document.querySelector("#chart-dialog").open'), 'expanded chart');
     await bounded(390);
-    await shot('mobile-expanded.png');
     const box = await set('const r=document.querySelector("#expanded-chart [data-plot]").getBoundingClientRect(); return [r.left+r.width*.5,r.top+r.height*.45]');
     await call('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: box[0], y: box[1] }] });
     await call('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
     await until(() => evaluate('!document.querySelector("#expanded-chart .chart-tip").hidden'), 'touch observation');
+    assert.equal(await evaluate('document.querySelectorAll("#expanded-chart [data-cursor] line").length'), 2);
+    assert.match(await evaluate('document.querySelector("#expanded-chart .chart-tip span").textContent'), /cm/);
     await click('#close-chart');
     await until(() => evaluate('!document.querySelector("#chart-dialog").open && document.activeElement.matches("#trend-card [data-expand]")'), 'restored focus');
+
+    const yLabels = () => set('return [...document.querySelectorAll("#trend-card svg text[text-anchor=end]")].map(node=>node.textContent)');
+    assert.ok(!(await yLabels()).includes('0.0'));
+    await click('#trend-zero');
+    assert.ok((await yLabels()).includes('0.0'));
+    await click('#trend-zero');
 
     await click('[data-days="14"]');
     assert.equal(await evaluate('document.querySelector("#date-from").value'), day(81));
@@ -218,6 +236,27 @@ async function main() {
     assert.equal(await evaluate('document.querySelector("#fruit-select").value'), '2');
     assert.equal(await evaluate('document.querySelectorAll("#fruit-legend [aria-pressed=true]").length'), 2);
 
+    const fruit = fixture(96, 18).lemon_daily[2].filter(row => row.date >= day(12) && row.date <= day(55));
+    const magnitude = fruit.at(-1).median - fruit[0].median;
+    const elapsed = (Date.parse(fruit.at(-1).date) - Date.parse(fruit[0].date)) / 86_400_000;
+    assert.equal(await evaluate('document.querySelector("#fruit-initial").textContent'), fruit[0].median.toFixed(2) + ' cm');
+    assert.equal(await evaluate('document.querySelector("#fruit-latest").textContent'), fruit.at(-1).median.toFixed(2) + ' cm');
+    assert.equal(await evaluate('document.querySelector("#fruit-days").textContent'), String(fruit.length));
+    assert.equal(await evaluate('document.querySelector("#fruit-rate").textContent'), '+' + (magnitude / elapsed).toFixed(3) + ' cm/day');
+
+    const selectOption = (id, value) => set('const el=document.getElementById(' + JSON.stringify(id) +
+      '); el.value=' + JSON.stringify(value) + '; el.dispatchEvent(new Event("change"))');
+    await selectOption('history-fruit', '2');
+    await selectOption('history-sort', 'smallest');
+    await selectOption('history-page-size', '24');
+    const history = await set('return [...document.querySelectorAll("#history-rows tr")].map(tr=>[...tr.cells].map(td=>td.textContent))');
+    assert.equal(history.length, 24);
+    assert.ok(history.every(row => row[1] === 'Fruit 2'));
+    const diameters = history.map(row => Number(row[2]));
+    assert.deepEqual(diameters, [...diameters].sort((a, b) => a - b));
+    await selectOption('history-fruit', '');
+    await selectOption('history-sort', 'newest');
+    await selectOption('history-page-size', '12');
     await click('#next-page');
     assert.match(await evaluate('document.querySelector("#page-status").textContent'), /^13/);
     await click('#export-csv');
@@ -230,6 +269,8 @@ async function main() {
     await set('window.previewFailure=true');
     await click('#refresh');
     await until(() => evaluate('document.querySelector("#feedback").textContent.includes("last successfully loaded")'), 'refresh error');
+    assert.equal(await evaluate('document.querySelector("#connection").textContent'), 'Server unavailable');
+    assert.notEqual(await evaluate('document.querySelector("#latest-date").textContent'), '—');
     await set('window.previewFailure=false; window.fixture=' + JSON.stringify(fixture(0, 0)));
     await click('#refresh');
     await until(() => evaluate('document.querySelector("#dashboard-content").hidden'), 'empty dashboard');
@@ -241,6 +282,7 @@ async function main() {
     await click('[data-days="all"]');
     await until(() => evaluate('document.querySelector("#stat-records").textContent==="1"'), 'single observation');
     assert.equal(await evaluate('document.querySelectorAll("#trend-card svg [data-series]").length'), 0);
+    assert.equal(await evaluate('document.querySelector("#fruit-rate").textContent'), '—');
     await bounded(390);
 
     await set('window.fixture=' + JSON.stringify(fixture(190, 60)));
@@ -248,9 +290,17 @@ async function main() {
     await until(() => evaluate('document.querySelectorAll("#fruit-select option").length===60'), 'large dataset');
     assert.equal(await evaluate('document.querySelectorAll("#history-rows tr").length'), 12);
     await bounded(390);
+    await call('Page.navigate', { url: base });
+    await until(() => evaluate('document.querySelector("#trend-card [data-series]") !== null'), 'screenshot fixture');
+    await delay(120);
+    await shot('mobile-390.png', true);
+    await viewport(1440, 1040, false);
+    await delay(120);
+    await shot('desktop-1440.png', true);
+    await viewport(390, 844, true);
     await call('Page.removeScriptToEvaluateOnNewDocument', { identifier: init.identifier });
     await call('Page.navigate', { url: base });
-    await until(() => evaluate('document.querySelector("#connection")?.textContent==="Up to date"'), 'live demo API');
+    await until(() => evaluate('document.querySelector("#connection")?.textContent==="Server online"'), 'live demo API');
     await bounded(390);
     console.log('Browser checks passed at 320, 375, 390, 768, 1024, 1440 and 1920 px.');
     console.log('Screenshots: ' + screenshots);

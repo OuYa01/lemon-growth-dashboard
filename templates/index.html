@@ -7,7 +7,7 @@
   <link rel="stylesheet" href="/static/style.css">
   <script src="/static/dashboard.js" defer></script>
 </head>
-<body>
+<body{% if public_research %} data-public-research="true"{% endif %}>
   <a class="skip" href="#overview">Skip to dashboard</a>
   <header class="topbar">
     <div class="shell topbar-inner">
@@ -15,15 +15,13 @@
         <span class="brand-mark" aria-hidden="true"><i></i></span>
         <span><strong>Citrus Growth Monitor</strong><small>El Guerdane Research Station</small></span>
       </a>
+      <span id="connection" class="badge connection" role="status">Checking server</span>
       <nav aria-label="Dashboard sections">
         <a href="#overview">Overview</a>
         <a href="#growth">Growth</a>
         <a href="#history">History</a>
       </nav>
-      <div class="top-actions">
-        <span id="connection" class="badge connection" role="status">Connecting</span>
-        <button id="refresh" class="button" type="button">Refresh</button>
-      </div>
+      <button id="refresh" class="button" type="button">Refresh</button>
     </div>
   </header>
 
@@ -44,7 +42,7 @@
       </div>
       <dl class="freshness">
         <div><dt>Last measurement</dt><dd id="latest-date">—</dd><dd id="data-age" class="secondary">Awaiting data</dd></div>
-        <div><dt>Last successful check</dt><dd id="last-check">—</dd></div>
+        <div><dt>Server last reached</dt><dd id="last-check">—</dd></div>
       </dl>
     </section>
 
@@ -69,6 +67,7 @@
         <article class="card stat"><h2>Median diameter</h2><p id="stat-diameter">—</p><small>Latest day in range</small></article>
         <article class="card stat"><h2>Days measured</h2><p id="stat-days">—</p><small>In selected range</small></article>
         <article class="card stat"><h2>Fruit-day records</h2><p id="stat-records">—</p><small>In selected range</small></article>
+        <article class="card stat"><h2>Average detection confidence</h2><p id="stat-confidence">—</p><small>Across the dataset</small></article>
       </section>
 
       <section class="card range-card" aria-labelledby="range-title">
@@ -103,6 +102,7 @@
               <label class="field">Metric
                 <select id="trend-metric"><option value="diameter">Diameter</option><option value="count">Fruits detected</option></select>
               </label>
+              <label class="axis-option" id="trend-axis"><input id="trend-zero" type="checkbox"> Start Y-axis at zero</label>
               <div class="legend" id="trend-legend" aria-label="Growth chart series">
                 <button class="legend-button" type="button" id="toggle-median" aria-pressed="true"><i></i> Median</button>
                 <button class="legend-button" type="button" id="toggle-spread" aria-pressed="true"><i class="spread"></i> Middle 50%</button>
@@ -149,8 +149,16 @@
           <div class="fruit-options">
             <label class="field">Fruit<select id="fruit-select"></select></label>
             <button class="button" id="compare-fruit" type="button">Add to comparison</button>
+            <label class="axis-option"><input id="fruit-zero" type="checkbox"> Start Y-axis at zero</label>
             <div class="legend" id="fruit-legend" aria-label="Selected fruit series"></div>
           </div>
+          <dl class="fruit-stats" aria-label="Selected fruit statistics in the date range">
+            <div><dt>Initial diameter</dt><dd id="fruit-initial">—</dd></div>
+            <div><dt>Latest diameter</dt><dd id="fruit-latest">—</dd></div>
+            <div><dt>Total change</dt><dd id="fruit-change">—</dd></div>
+            <div><dt>Observed days</dt><dd id="fruit-days">—</dd></div>
+            <div><dt>Avg. change per elapsed day</dt><dd id="fruit-rate">—</dd></div>
+          </dl>
           <div class="plot" tabindex="0" aria-label="Individual growth chart. Use arrow keys for observations." data-plot>
             <svg aria-hidden="true"></svg><div class="chart-tip" role="status" hidden></div>
           </div>
@@ -171,13 +179,27 @@
             <h3>Daily records</h3>
             <button class="button primary" id="export-csv" type="button">Export CSV</button>
           </div>
+          <div class="history-filters">
+            <label class="field">Fruit<select id="history-fruit"><option value="">All fruits</option></select></label>
+            <label class="field">Sort by
+              <select id="history-sort">
+                <option value="newest">Newest date</option><option value="oldest">Oldest date</option>
+                <option value="largest">Largest diameter</option><option value="smallest">Smallest diameter</option>
+                <option value="fruit">Fruit ID</option>
+              </select>
+            </label>
+            <label class="field">Rows per page
+              <select id="history-page-size"><option>12</option><option>24</option><option>48</option></select>
+            </label>
+          </div>
           <div class="table-scroll" role="region" aria-label="Measurement history table" tabindex="0">
             <table>
               <caption class="sr-only">Daily fruit diameter summaries in the selected date range</caption>
-              <thead><tr><th scope="col">Date</th><th scope="col">Fruit</th><th scope="col">Diameter (cm)</th></tr></thead>
+              <thead><tr><th scope="col">Date</th><th scope="col">Fruit</th><th scope="col">Diameter (cm)</th><th scope="col">Confidence</th><th scope="col">Observations</th></tr></thead>
               <tbody id="history-rows"></tbody>
             </table>
           </div>
+          <p class="history-note">A dash indicates a value unavailable for that daily record.</p>
           <div class="pagination">
             <span id="page-status" aria-live="polite"></span>
             <div><button class="button" id="previous-page" type="button">Previous</button>
@@ -193,7 +215,7 @@
     </div>
 
     <footer class="footer">
-      <span>El Guerdane Research Station</span>
+      <span>Developed by Oussama Laamri</span>
       <span>Diameter in cm · Measurements below 70% confidence excluded</span>
     </footer>
   </main>
